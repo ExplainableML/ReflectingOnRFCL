@@ -1,20 +1,22 @@
-# <div align="center"><b> A Unified Continual Learning Framework with General <br /> Parameter-Efficient Tuning </b></div>
+# <div align="center"><b> Parameter-Efficient Tuning for Continual Learning Codebase </b></div>
 
+This codebase encompasses the continual learning approaches ["Learning to Prompt"](https://arxiv.org/abs/2112.08654) (L2P), ["DualPrompt"](https://arxiv.org/abs/2204.04799) (DP), and ["Learning-Accumulation-Ensemble"](https://arxiv.org/abs/2303.10070) (LAE). 
 <div align="center">
 
-[Qiankun Gao](https://github.com/gqk), [Chen Zhao](https://zhao-chen.com/), [Yifan Sun](https://yifansun-reid.github.io), Teng Xi, Gang Zhang, [Bernard Ghanem](https://www.bernardghanem.com/), [Jian Zhang](https://github.com/jianzhangcs)
+<img src='image/l2p.png' width="80%" />
 
-[[`Paper`](https://github.com/gqk/LAE/files/12387816/03318.pdf)] [[`Supp`](https://github.com/gqk/LAE/files/12387826/03318-supp.pdf)] [[`arXiv`](https://arxiv.org/abs/2303.10070)] [[`BibTex`](#citation)] 
+*Learning to Prompt for Continual Learning*
 
-<br />
+<img src='image/dp.png' width="80%" />
 
-<img src='https://github.com/gqk/LAE/assets/73707470/4db6b2d1-7c2e-4211-a4e4-6bf8380d0132' width="80%" />
+*DualPrompt: Complementary Prompting for Rehearsal-free Continual Learning*
+
+<img src='image/lae.png' width="80%" />
+
+*A Unified Continual Learning Framework with General Parameter-Efficient Tuning*
 
 </div>
 
-## News
-- [2023/08/19] Camera ready is submitted. 
-- [2023/07/14] Accepted to ICCV 2023 as poster presentation, code is released to the public!
 
 ## Installation
 
@@ -51,51 +53,19 @@
 
 ## Experiment
 
-- Generate config file (replace `<root>` with your dataset root path)
+- Config files for the different approaches are stored in `config/experiments`.
+- To run experiments on either CIFAR100 or ImageNet-r execute
 
     ```shell
-    python main.py data.root=<root> data.dataset=cifar100 --print_config > cifar100.yaml
+    python main.py --config=experiments/vit_<approach>.yaml extends="[base/<dataset>_order1.yaml]"
     ```
-
-- Run code with an experiment config file
-    ```shell
-    python main.py --config=cifar100.yaml
-    ```
-
-- Reproduce results in the paper
-
-  We provide [configs](./config) and [Makefile](./Makefile) to quickly reproduce the ten-tasks experimental results reported in the paper, run the following command if the `make` has been installed:
-
-    ```shell
-    make vit_adapter
-    make vit_lora
-    make vit_prefix
-    make swin_adapter
-    make convnext_adapter
-    ```
-
-    Run `make` command with `BASE` arg (default is `base/cifar100_order1.yaml`) to reproduce other experiments, _e.g._:
-    ```
-    make BASE="base/imagenet-r_order1.yaml" vit_adapter
-    ```
-
-    Modifiy `data.num_increment_classes` (`5/10` for CIFAR100/ImageNet-R) in base config files to reproduce `20-task` experiments.
 
 ## Acknowledgement
 
+- Official LAE implementation [LAE](https://github.com/gqk/LAE)
 - PyTorch implementation of [L2P](https://github.com/JH-LEE-KR/l2p-pytorch) and [DualPrompt](https://github.com/JH-LEE-KR/dualprompt-pytorch).
 - JAX implementation of L2P and DualPrompt: https://github.com/google-research/l2p.
 - [CODA-Prompt ](https://github.com/GT-RIPL/CODA-Prompt), state-of-the-art work from CVPR 2023.
 - [ESN](https://github.com/iamwangyabin/ESN), state-of-the-art work from AAAI 2023.
 - [Continumm](https://github.com/Continvvm/continuum), awesome data loading library for Continual Learning.
 
-## Citation
-
-```
-@article{gao2023lae,
-  title = {A Unified Continual Learning Framework with General Parameter-Efficient Tuning},
-  author = {Qiankun Gao, Chen Zhao, Yifan Sun, Teng Xi, Gang Zhang, Bernard Ghanem, Jian Zhang},
-  journal = {International Conference on Computer Vision (ICCV)},
-  year = {2023}
-}
-```
