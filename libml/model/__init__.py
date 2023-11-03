@@ -7,52 +7,64 @@ from typing import Any, Dict, List
 import torch.nn as nn
 
 from .avg_token import AvgToken
-from .backbone import vit, swin, convnext
+from .backbone import vit_lae, vit_l2p, vit_dp
 from .head.dynamic_simple import DynamicSimpleHead
 from .utils import freeze, unfreeze
 
 
 _BACKBONE = {
-    "ViT-B_16": vit.vit_b16_in21k,
-    "Swin-B": swin.swin_base_patch4_window7_224_in22k,
-    "ConvNeXt-B": convnext.convnext_base_in22k,
+    "ViT-B_16_lae": vit_lae.vit_b16_in21k,
+    "ViT-B_16_l2p": vit_l2p.vit_base_patch16_224_in21k,
+    "ViT-B_16_dp": vit_dp.vit_base_patch16_224_in21k,
 }
 
 
 @dataclass
 class ModelConf:
-    backbone: str = "ViT-B_16"
+    backbone: str = "ViT-B_16_lae"
     backbone_kwargs: Dict[str, Any] = field(default_factory=lambda: {})
     head_kwargs: Dict[str, Any] = field(default_factory=lambda: {})
+    freeze: List[str] = field(default_factory=lambda: ["blocks", "patch_embed", "cls_token", "norm", "pos_embed"])
 
 
 class Model(nn.Module):
     backbone: nn.Module
     head: nn.Module
 
-    def __init__(self, cfg: ModelConf):
+    def __init__(self, cfg: ModelConf, query=False):
         super().__init__()
 
         self.cfg = cfg
-        self.setup()
+        self.setup(query)
 
-    def setup(self):
+    def setup(self, query):
         self.backbone = self.create_backbone()
-        self.head = self.create_head()
+        if not query:
+            self.head = self.create_head()
+        else:
+            self.head = nn.Identity()
 
     def forward(self, *args, **kwargs):
-        return self.head(self.backbone(*args, **kwargs))
+        if self.cfg.backbone.endswith("lae"):
+            out = self.head(self.backbone(*args, **kwargs))
+        else:
+            out = self.backbone(*args, **kwargs)
+            out['logits'] = self.head(out['x'])
+        return out
 
     def create_backbone(self):
         if self.cfg.backbone in _BACKBONE:
             return _BACKBONE[self.cfg.backbone](**self.cfg.backbone_kwargs)
 
-        if self.cfg.backbone.startswith("swin_"):
-            module, fn_name = swin, self.cfg.backbone
-        elif self.cfg.backbone.startswith("convnext_"):
-            module, fn_name = vit, self.cfg.backbone
-        elif self.cfg.backbone.startswith("vit_"):
-            module, fn_name = vit, self.cfg.backbone
+        if self.cfg.backbone.startswith("vit_"):
+            if self.cfg.backbone.endswith("l2p"):
+                module, fn_name = vit_l2p, self.cfg.backbone
+            elif self.cfg.backbone.endswith("dp"):
+                module, fn_name = vit_dp, self.cfg.backbone
+            elif self.cfg.backbone.endswith("lae"):
+                module, fn_name = vit_lae, self.cfg.backbone
+            else:
+                raise KeyError(f"Unknown backbone {self.cfg.backbone}")
         else:
             raise KeyError(f"Unknown backbone {self.cfg.backbone}")
 
@@ -63,6 +75,9 @@ class Model(nn.Module):
 
     def create_head(self):
         assert self.backbone is not None, "Create backbone first"
+
+        #if not self.cfg.backbone.endswith("lae"):
+        #    return nn.Identity()
 
         kwargs = dict(**self.cfg.head_kwargs)
         kwargs["num_features"] = self.backbone.num_features

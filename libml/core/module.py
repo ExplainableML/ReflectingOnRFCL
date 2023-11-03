@@ -7,7 +7,9 @@ from typing import List, Tuple, Union
 
 import torch
 import torch.nn as nn
-from absl import logging
+import wandb
+import copy
+from absl import logging, flags
 from omegaconf import DictConfig
 from omegaconf import OmegaConf as oc
 from torch.nn.parallel import DistributedDataParallel
@@ -46,6 +48,7 @@ class ModuleConf:
 
 class Module(ModuleABC):
     model: nn.Module
+    query_function: nn.Module
     model_wrap: Union[nn.Module, DistributedDataParallel]
     train_loader: DataLoader
     val_loader: DataLoader
@@ -57,6 +60,7 @@ class Module(ModuleABC):
         super().__init__()
         self.cfg = cfg
         self.model = None
+        self.query_function = None
 
     def setup(self):
         self.setup_loader()
@@ -66,7 +70,7 @@ class Module(ModuleABC):
 
         logging.info(f"==> model overview:\n{self.model}")
 
-        if self.cfg.summary_depth < 0:
+        if self.cfg.summary_depth < 0 or not self.cfg.pet_cls.startswith('LAE'):
             return
 
         input_size = next(iter(self.val_loader))[0][:1].shape
@@ -85,17 +89,24 @@ class Module(ModuleABC):
     def setup_model(self):
         if self.model is None:
             self.model = Model(self.cfg.model)
+            #if self.cfg.pet_cls.startswith('LAE'):
             for task_id in range(self.current_task):
                 self.model.head.append(self.datamodule.num_classes_of(task_id))
+            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP'):
+                qf_conf = copy.deepcopy(self.cfg.model)
+                qf_conf.backbone_kwargs = {"num_classes": self.cfg.model.backbone_kwargs.num_classes}
+                self.query_function = Model(qf_conf, query=True)
+                self.query_function.to(self.device).eval()
 
+        #if self.cfg.pet_cls.startswith('LAE'):
         self.model.head.append(self.datamodule.num_new_classes)
         self.model.to(self.device).train()
 
         n_tasks = self.current_task + 1
-        self.val_acc = Accuracy()
-        self.val_task_accs = nn.ModuleList([Accuracy() for _ in range(n_tasks)])
+        self.val_acc = Accuracy().to(self.device)
+        self.val_task_accs = nn.ModuleList([Accuracy().to(self.device) for _ in range(n_tasks)])
         self.val_task_local_accs = nn.ModuleList(
-            [Accuracy() for _ in range(n_tasks)]
+            [Accuracy().to(self.device) for _ in range(n_tasks)]
         )
 
     def filter_state_dict(self, state_dict):
@@ -267,6 +278,13 @@ class Module(ModuleABC):
             sum([acc.compute() * 100 for acc in self.val_task_accs]) / n_tasks,
             render(self.val_task_local_accs),
         )
+
+        wb_log = {
+            "Global Acc": self.val_acc.compute() * 100,
+            **{f"Global Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_accs)},
+            **{f"Local Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_local_accs)},
+        }
+        if not flags.FLAGS.debug: wandb.log(wb_log)
 
     def configure_optimizer(
         self, *modules: List[nn.Module]

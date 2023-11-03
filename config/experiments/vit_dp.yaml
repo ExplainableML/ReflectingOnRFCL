@@ -1,0 +1,52 @@
+extends:
+  - ../base/cifar100_order1.yaml
+module:
+  model:
+    backbone: ViT-B_16_dp
+    freeze:
+      - blocks
+      - patch_embed
+      - cls_token
+      - norm
+      - pos_embed
+    backbone_kwargs:
+      prompt_pool: True
+      pool_size: 10
+      prompt_length: 5
+      top_k: 5
+      prompt_init: uniform
+      prompt_key: True
+      prompt_key_init: uniform
+      use_prompt_mask: False
+      embedding_key: cls
+      batchwise_prompt: False
+      num_classes: ${data.num_classes}
+      head_type: token
+      use_g_prompt: True
+      g_prompt_length: 5
+      g_prompt_layer_idx:
+        - 0
+        - 1
+      use_prefix_tune_for_g_prompt: True
+      use_e_prompt: True
+      e_prompt_layer_idx:
+        - 2
+        - 3
+        - 4
+      use_prefix_tune_for_e_prompt: True
+  adapt_blocks: [0]
+  pet_cls: DP
+  pet_kwargs:
+    shared_prompt_pool: False
+    shared_prompt_key: False
+    predefined_key: ''
+    pull_constraint: True
+    pull_constraint_coeff: 0.1
+    reinit_optimizer: True
+  summary_depth: 0
+  clip_grad_norm: 1.0
+  optimizer:
+    lr: 0.001875
+data:
+  dataloader:
+    batch_size: 16

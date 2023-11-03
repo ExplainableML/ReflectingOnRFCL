@@ -1,0 +1,40 @@
+extends:
+  - ../base/cifar100_order1.yaml
+module:
+  model:
+    backbone: ViT-B_16_l2p
+    freeze:
+      - blocks
+      - patch_embed
+      - cls_token
+      - norm
+      - pos_embed
+    backbone_kwargs:
+      prompt_pool: True
+      pool_size: 10
+      prompt_length: 5
+      top_k: 5
+      prompt_init: uniform
+      prompt_key: True
+      prompt_key_init: uniform
+      use_prompt_mask: False
+      embedding_key: cls
+      batchwise_prompt: False
+      num_classes: 0
+      head_type: prompt
+  adapt_blocks: [0]
+  pet_cls: L2P
+  pet_kwargs:
+    pull_constraint: True
+    pull_constraint_coeff: 0.1
+    predefined_key: ''
+    shared_prompt_pool: False
+    shared_prompt_key: False
+    reinit_optimizer: True
+  summary_depth: 0
+  clip_grad_norm: 1.0
+  optimizer:
+    lr: 0.001875
+data:
+  dataloader:
+    batch_size: 16

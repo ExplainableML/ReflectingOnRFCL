@@ -13,6 +13,7 @@ data:
   root: ./data
   num_init_classes: 0
   num_increment_classes: 20
+  num_classes: 200
   class_order: null
   memory:
     algo_name: herding

@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -13,16 +14,16 @@ from torchmetrics import Accuracy
 
 from libml.core import App, Conf, DataModule, Module, ModuleConf
 from libml.data import build_imagenet_transform
-from libml.model.pet import Adapter, Conv2dAdapter, KVLoRA, Prefix
+from libml.model.pet import Adapter, Conv2dAdapter, KVLoRA, Prefix, PromptPool
 from libml.model.utils import freeze, unfreeze
-from libml.model.backbone.swin import SwinTransformer
-from libml.model.backbone.convnext import ConvNeXt
+#from libml.model.backbone.swin import SwinTransformer
+#from libml.model.backbone.convnext import ConvNeXt
 
 
 @dataclass
 class MyModuleConf(ModuleConf):
     adapt_blocks: List[int] = field(default_factory=lambda: [0, 1, 2, 3, 4])
-    pet_cls: str = "Adapter"  # enum: Adapter, LoRA, Prefix
+    pet_cls: str = "LAE-Adapter"  # enum: Adapter, LoRA, Prefix
     pet_kwargs: Dict[str, Any] = field(default_factory=lambda: {})
     num_emas: int = 1
     ema_decay: float = 0.9999
@@ -53,23 +54,34 @@ class MyModule(Module):
     def setup_model(self):
         super().setup_model()
 
-        if getattr(self, "pets_emas", None) is None:
-            freeze(self.model.backbone)
-            self.pets_emas = nn.ModuleList([])
-            self.pets = self.create_pets()
-            logging.info(f"==> pets:\n{self.pets}")
-        elif len(self.pets_emas) < self.cfg.num_emas:
-            idx = len(self.pets_emas)
-            ema = ModelEmaV2(self.pets, decay=self.cfg.ema_decay)
-            self.pets_emas.append(ema)
+        if self.cfg.pet_cls.startswith("LAE"):
+            if getattr(self, "pets_emas", None) is None:
+                freeze(self.model.backbone)
+                self.pets_emas = nn.ModuleList([])
+                self.pets = self.create_pets()
+                logging.info(f"==> pets:\n{self.pets}")
+            elif len(self.pets_emas) < self.cfg.num_emas:
+                idx = len(self.pets_emas)
+                ema = ModelEmaV2(self.pets, decay=self.cfg.ema_decay)
+                self.pets_emas.append(ema)
+            self.attach_pets(self.pets)
+        else:
+            if self.cfg.model.freeze:
+                # all parameters are frozen for original vit model
+                for p in self.query_function.parameters():
+                    p.requires_grad = False
 
-        self.train_acc = Accuracy()
+                # freeze args.freeze[blocks, patch_embed, cls_token] parameters
+                for n, p in self.model.backbone.named_parameters():
+                    if n.startswith(tuple(self.cfg.model.freeze)):
+                        p.requires_grad = False
+            n_parameters = sum(p.numel() for p in self.model.backbone.parameters() if p.requires_grad)
+            logging.info(f'number of params: {n_parameters}')
+        self.train_acc = Accuracy().to(self.device)
         self.loss_fn = nn.CrossEntropyLoss()
 
-        self.attach_pets(self.pets)
-
     def create_pets_swin(self):
-        assert self.cfg.pet_cls == "Adapter", "Not implemented PET"
+        assert self.cfg.pet_cls.endswith("Adapter"), "Not implemented PET"
 
         blocks = []
         for layer in self.model.backbone.layers:
@@ -82,7 +94,7 @@ class MyModule(Module):
         return nn.ModuleList(adapters)
 
     def create_pets_convnext(self):
-        assert self.cfg.pet_cls == "Adapter", "Not implemented PET"
+        assert self.cfg.pet_cls.endswith("Adapter"), "Not implemented PET"
 
         n = len(self.cfg.adapt_blocks)
         stages = self.model.backbone.stages
@@ -96,17 +108,17 @@ class MyModule(Module):
         return nn.ModuleList(adapters)
 
     def create_pets_vit(self):
-        assert self.cfg.pet_cls in ["Adapter", "LoRA", "Prefix"]
+        assert self.cfg.pet_cls.startswith("LAE"), "Not implemented PET"
 
         n = len(self.cfg.adapt_blocks)
         embed_dim = self.model.backbone.embed_dim
 
         kwargs = dict(**self.cfg.pet_kwargs)
-        if self.cfg.pet_cls == "Adapter":
+        if self.cfg.pet_cls.endswith("Adapter"):
             kwargs["embed_dim"] = embed_dim
             return nn.ModuleList([Adapter(**kwargs) for _ in range(n)])
 
-        if self.cfg.pet_cls == "LoRA":
+        if self.cfg.pet_cls.endswith("LoRA"):
             kwargs["in_features"] = embed_dim
             kwargs["out_features"] = embed_dim
             return nn.ModuleList([KVLoRA(**kwargs) for _ in range(n)])
@@ -115,16 +127,16 @@ class MyModule(Module):
         return nn.ModuleList([Prefix(**kwargs) for i in range(n)])
 
     def create_pets(self):
-        if isinstance(self.model.backbone, SwinTransformer):
-            return self.create_pets_swin()
+        #if isinstance(self.model.backbone, SwinTransformer):
+        #    return self.create_pets_swin()
 
-        if isinstance(self.model.backbone, ConvNeXt):
-            return self.create_pets_convnext()
+        #if isinstance(self.model.backbone, ConvNeXt):
+        #    return self.create_pets_convnext()
 
         return self.create_pets_vit()
 
     def attach_pets_swin(self, pets: nn.ModuleList):
-        assert self.cfg.pet_cls == "Adapter", "Not implemented PET"
+        assert self.cfg.pet_cls.endswith("Adapter"), "Not implemented PET"
 
         blocks = []
         for layer in self.model.backbone.layers:
@@ -134,7 +146,7 @@ class MyModule(Module):
             blocks[b].attach_adapter(attn=pets[i])
 
     def attach_pets_convnext(self, pets: nn.ModuleList):
-        assert self.cfg.pet_cls == "Adapter", "Not implemented PET"
+        assert self.cfg.pet_cls.endswith("Adapter"), "Not implemented PET"
 
         n = len(self.cfg.adapt_blocks)
         stages = self.model.backbone.stages
@@ -148,14 +160,14 @@ class MyModule(Module):
             stage.attach_adapter(**{f"blocks.{idx}": pets[i]})
 
     def attach_pets_vit(self, pets: nn.ModuleList):
-        assert self.cfg.pet_cls in ["Adapter", "LoRA", "Prefix"]
+        assert self.cfg.pet_cls.startswith('LAE'), "Not implemented PET"
 
-        if self.cfg.pet_cls == "Adapter":
+        if self.cfg.pet_cls.endswith("Adapter"):
             for i, b in enumerate(self.cfg.adapt_blocks):
                 self.model.backbone.blocks[b].attach_adapter(attn=pets[i])
             return
 
-        if self.cfg.pet_cls == "LoRA":
+        if self.cfg.pet_cls.endswith( "LoRA"):
             for i, b in enumerate(self.cfg.adapt_blocks):
                 self.model.backbone.blocks[b].attn.attach_adapter(qkv=pets[i])
             return
@@ -164,11 +176,11 @@ class MyModule(Module):
             self.model.backbone.blocks[b].attn.attach_prefix(pets[i])
 
     def attach_pets(self, pets: nn.ModuleList):
-        if isinstance(self.model.backbone, SwinTransformer):
-            return self.attach_pets_swin(pets)
+        #if isinstance(self.model.backbone, SwinTransformer):
+        #    return self.attach_pets_swin(pets)
 
-        if isinstance(self.model.backbone, ConvNeXt):
-            return self.attach_pets_convnext(pets)
+        #if isinstance(self.model.backbone, ConvNeXt):
+        #    return self.attach_pets_convnext(pets)
 
         return self.attach_pets_vit(pets)
 
@@ -185,32 +197,46 @@ class MyModule(Module):
         if self.current_task == 0 or self.cfg.num_freeze_epochs < 1:
             return
 
-        if self.current_epoch == 0:
-            freeze(self.pets)
-            logging.info("===> Freeze pets")
+        if self.cfg.pet_cls.startswith("LAE"):
+            if self.current_epoch == 0:
+                freeze(self.pets)
+                logging.info("===> Freeze pets")
 
-        if self.current_epoch == self.cfg.num_freeze_epochs:
-            unfreeze(self.pets)
-            logging.info("===> Unfreeze pets")
+            if self.current_epoch == self.cfg.num_freeze_epochs:
+                unfreeze(self.pets)
+                logging.info("===> Unfreeze pets")
 
     def train_step(
         self, batch, batch_idx
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         num_old_classes = self.datamodule.num_old_classes
-        output = self(batch[0])
-        self.train_acc.update(output, batch[1])
-        output = output[:, num_old_classes:]
+        if self.cfg.pet_cls.startswith("L2P") or self.cfg.pet_cls.startswith("DP"):
+            with torch.no_grad():
+                if self.query_function is not None:
+                    output = self.query_function(batch[0])
+                    cls_features = output['pre_logits']
+                else:
+                    cls_features = None
+            output = self((batch[0], cls_features))
+            logits = output['logits']
+        else:
+            logits = self(batch[0])
+        self.train_acc.update(logits, batch[1])
+        logits = logits[:, num_old_classes:]
         target = batch[1] - num_old_classes
-        loss = self.loss_fn(output, target)
+        loss = self.loss_fn(logits, target)
+        if not self.cfg.pet_cls.startswith("LAE") and self.cfg.pet_kwargs.pull_constraint and 'reduce_sim' in output:
+            loss = loss - self.cfg.pet_kwargs.pull_constraint_coeff * output['reduce_sim']
         loss_dict = {"loss": loss, "acc": self.train_acc.compute() * 100}
         return loss, loss_dict
 
     def post_train_step(self):
-        for idx, ema in enumerate(reversed(self.pets_emas)):
-            if idx == 0:  # the last one
-                ema.update(self.pets)
-            else:
-                ema.update(self.pets_emas[idx - 1])
+        if self.cfg.pet_cls.startswith("LAE"):
+            for idx, ema in enumerate(reversed(self.pets_emas)):
+                if idx == 0:  # the last one
+                    ema.update(self.pets)
+                else:
+                    ema.update(self.pets_emas[idx - 1])
 
     def eval_epoch(self, loader):
         task_ranges = []
@@ -223,21 +249,33 @@ class MyModule(Module):
         pred_on, pred_off, pred_ens, gts = [], [], [], []
         for _, batch in enumerate(loader):
             input, target = batch[:2]
-            output, bs = self(input), input.shape[0]
-            pred_on.append(output.argmax(dim=1))
-            output_emas = [output.softmax(dim=1)]
-            for ema in self.pets_emas:
-                self.attach_pets(ema.module)
-                output_emas.append(self(input).softmax(dim=1))
+            if self.cfg.pet_cls.startswith("L2P") or self.cfg.pet_cls.startswith("DP"):
+                if self.query_function is not None:
+                    output = self.query_function(batch[0])
+                    cls_features = output['pre_logits']
+                else:
+                    cls_features = None
+                output = self((input, cls_features))
+                output = output['logits']
+                pred_on.append(output.argmax(dim=1))
+                pred_off.append(output.argmax(dim=1))
+            else:
+                output, bs = self(input), input.shape[0]
+                pred_on.append(output.argmax(dim=1))
+                output_emas = [output.softmax(dim=1)]
+                for ema in self.pets_emas:
+                    self.attach_pets(ema.module)
+                    output_emas.append(self(input).softmax(dim=1))
 
-            for oe in output_emas[1:]:
-                pred_off.append(oe.argmax(dim=1))
-                break
+                for oe in output_emas[1:]:
+                    pred_off.append(oe.argmax(dim=1))
+                    break
 
-            if self.cfg.eval_only_emas and len(output_emas) > 1:
-                output_emas = output_emas[1:]
-            self.attach_pets(self.pets)
-            output = torch.stack(output_emas, dim=-1).max(dim=-1)[0]
+                if self.cfg.eval_only_emas and len(output_emas) > 1:
+                    output_emas = output_emas[1:]
+                self.attach_pets(self.pets)
+                output = torch.stack(output_emas, dim=-1).max(dim=-1)[0]
+
             self.val_acc.update(output, target)
             for t in batch[2].long().unique().tolist():
                 sel = batch[2] == t
@@ -249,6 +287,11 @@ class MyModule(Module):
 
             pred_ens.append(output.argmax(dim=1))
             gts.append(target)
+        logging.info('debug predictions')
+        for i in np.random.randint(0, len(output), 3):
+            logging.info(f'sample {i}')
+            logging.info(output[i])
+            logging.info(target[i])
         return pred_on, pred_off, pred_ens, gts
 
     def post_eval_epoch(self, result):
@@ -267,7 +310,10 @@ class MyModule(Module):
         torch.save(gts, f=f"{self.trainer.ckpt_dir}/gts.pt")
 
     def configure_optimizer(self, *_):
-        return super().configure_optimizer(self.model.head, self.pets)
+        if self.cfg.pet_cls in ["L2P", "DP"]:
+            return super().configure_optimizer(self.model.head, self.model.backbone)
+        else:
+            return super().configure_optimizer(self.model.head, self.pets)
 
 
 if __name__ == "__main__":

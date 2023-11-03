@@ -1,5 +1,5 @@
 extends:
-  - ./base/cifar100_order1.yaml
+  - ../base/cifar100_order1.yaml
 module:
   model:
     backbone: ConvNeXt-B

@@ -1,10 +1,10 @@
 extends:
-  - ./base/cifar100_order1.yaml
+  - ../base/cifar100_order1.yaml
 module:
   model:
-    backbone: ViT-B_16
+    backbone: ViT-B_16_lae
   adapt_blocks: [0, 1, 2, 3, 4]
-  pet_cls: Prefix
+  pet_cls: LAE_Prefix
   pet_kwargs:
     length: 10
     key_scale: null

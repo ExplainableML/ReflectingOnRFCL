@@ -763,7 +763,7 @@ def _create_vision_transformer(
         VisionTransformer,
         variant,
         pretrained,
-        default_cfg=default_cfg,
+        pretrained_cfg=default_cfg,
         pretrained_filter_fn=checkpoint_filter_fn,
         pretrained_custom_load="npz" in default_cfg["url"],
         **kwargs,

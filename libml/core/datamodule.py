@@ -27,6 +27,7 @@ class DataConf:
     root: str = "./data"
     num_init_classes: int = 0
     num_increment_classes: int = 10
+    num_classes: int = 100
     class_order: Optional[List[int]] = None
     memory: MemoryConf = MemoryConf()
     dataloader: DataLoaderConf = DataLoaderConf()

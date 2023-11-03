@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 
+import wandb
+from omegaconf import DictConfig, OmegaConf
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Type
-
 from absl import app, flags
 
 from ..utils.config import build_config
@@ -52,6 +53,9 @@ class App:
             log_dir=self.root / "logs",
         )
         config, args = build_config(**kwargs)
+        if not FLAGS.debug:
+            wandb.init(project="Prompt-based CL", config=OmegaConf.to_container(config, resolve=True, throw_on_missing=True))
+            wandb.run.name = f"{config.module.pet_cls}"
         datamodule = self.datamodule_cls(config.data)
         module = self.module_cls(config.module)
         trainer = self.trainer_cls(config, args.log_dir, **self.kwargs)
