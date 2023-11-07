@@ -122,3 +122,112 @@ class Conv2dLoRA(nn.Module):
             module.groups,
         )
         return output
+
+
+class KVLoRAPool(nn.Module):
+    def __init__(
+        self,
+        in_features,
+        out_features,
+        pool_size: int = None,
+        use_key: bool = True,
+        key_init: str = "zero",
+        top_k: int = 1,
+        embed_key: str = "input",
+        rank: Union[int, Tuple[int]] = 5,
+        scale: Union[None, float, Tuple[float, float]] = None,
+    ):
+        super().__init__()
+
+        assert rank > 0
+
+        self.pool_size = pool_size
+        self.use_key = use_key
+        self.top_k = top_k
+        self.embed_key = embed_key
+
+        if self.pool_size:
+            self.A_pool = nn.ParameterList(
+                [nn.Parameter(torch.zeros((pool_size, rank, in_features))) for _ in range(2)]
+            )
+            self.B_pool = nn.ParameterList(
+                [nn.Parameter(torch.zeros((pool_size, out_features, rank))) for _ in range(2)]
+            )
+        else:
+            raise NotImplementedError
+
+        if self.use_key:
+            key_shape = (pool_size, in_features)
+            if key_init == "zero":
+                self.pool_keys = nn.Parameter(torch.zeros(key_shape))
+            elif key_init == "uniform":
+                self.pool_keys = nn.Parameter(torch.randn(key_shape))
+                nn.init.uniform_(self.pool_keys, -1, 1)
+        else:
+            raise NotImplementedError
+
+        if not isinstance(scale, tuple):
+            scale = (scale, scale)
+        self.scale = nn.ModuleList([Scaler(scale[0]), Scaler(scale[1])])
+
+        self.reduce_sim = 0
+
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        # initialize A the same way as the default for nn.Linear and B to zero
+        for i in range(2):
+            for p in range(self.pool_size):
+                nn.init.kaiming_uniform_(self.A_pool[i][p], a=math.sqrt(5))
+                nn.init.zeros_(self.B_pool[i][p])
+
+    def l2_normalize(self, x, dim=None, epsilon=1e-12):
+        """Normalizes a given vector or matrix."""
+        square_sum = torch.sum(x ** 2, dim=dim, keepdim=True)
+        x_inv_norm = torch.rsqrt(torch.maximum(square_sum, torch.tensor(epsilon, device=x.device)))
+        return x * x_inv_norm
+
+    def forward(self, module: nn.Linear, input: torch.Tensor):
+        self.reduce_sim = 0
+        b, n, c = input.shape
+        if self.embed_key == 'mean':
+            input_key = torch.mean(input, dim=1)
+        elif self.embed_key == 'max':
+            input_key = torch.max(input, dim=1)[0]
+        elif self.embed_key == 'mean_max':
+            input_key = torch.max(input, dim=1)[0] + 2 * torch.mean(input, dim=1)
+        elif self.embed_key == 'random':
+            input_key = torch.randn(b, c).to(input.device)
+        else:
+            raise NotImplementedError
+
+        pool_keys_norm = self.l2_normalize(self.pool_keys, dim=1)
+        input_key_norm = self.l2_normalize(input_key, dim=1)
+
+        similarity = torch.matmul(input_key_norm, pool_keys_norm.T)
+        _, idxs = torch.topk(similarity, self.top_k, dim=1)
+
+        if self.pool_size:
+            weight = torch.zeros(b, *module.weight.shape).to(input.device)
+            for k in range(self.top_k):
+                lora_A = [self.A_pool[i][idxs[:, k]].squeeze(0) for i in range(2)]
+                lora_B = [self.B_pool[i][idxs[:, k]].squeeze(0) for i in range(2)]
+
+                items = zip(self.scale, lora_A, lora_B)
+                w = torch.cat([s(B @ A) for s, A, B in items], dim=1)
+                zeros = torch.zeros_like(weight)[:, : -w.shape[1]]
+                w = torch.cat([zeros, w], dim=1)
+                weight += w
+        else:
+            raise NotImplementedError
+
+        # TODO: find a more efficient way to do this
+        output = torch.zeros(b, n, c*3).to(input.device)
+        for i, x in enumerate(input):
+            output[i] = F.linear(x, module.weight + weight[i], module.bias)
+
+        batched_key_norm = pool_keys_norm[idxs]
+        input_key_norm = input_key_norm.unsqueeze(1)  # B, 1, C
+        sim = batched_key_norm * input_key_norm  # B, top_k, C
+        self.reduce_sim += torch.sum(sim) / b  # Scalar
+        return output

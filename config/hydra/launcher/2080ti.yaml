@@ -5,11 +5,11 @@ partition: 'gpu-2080ti'
 timeout_min: 4320 # 72h
 gres: 'gpu:1'
 gpus_per_task: 1
-additional_parameters:
-    {
-        mail-type: 'ALL,ARRAY_TASKS',
-        mail-user: 'lukas.thede@uni-tuebingen.de',
-    }
+#additional_parameters:
+#    {
+#        mail-type: 'ALL,ARRAY_TASKS',
+#        mail-user: 'lukas.thede@uni-tuebingen.de',
+#    }
 setup:
     - source scripts/slurm_setup.sh
 # submitit_folder: ${hydra.sweep.dir}/.submitit/%j

@@ -1,0 +1,39 @@
+defaults:
+  - data: cifar100_order1
+  - module: module
+  - wandb: wandb
+  - _self_
+
+seed_everything: 1
+accelerator: gpu
+strategy: null
+alsologtostderr: True
+showprefixforinfo: False
+verbosity: 0
+devices: 1
+num_nodes: 1
+precision: 32
+benchmark: True
+deterministic: True
+checkpoint: False
+evaluate: False
+
+module:
+  model:
+    backbone: ViT-B_16_lae
+    backbone_kwargs: {}
+    head_kwargs: {}
+  adapt_blocks: [0, 1, 2, 3, 4]
+  pet_cls: PoolLoRA
+  pet_kwargs:
+    rank: 5
+    scale: null
+    pool_size: 10
+    use_key: True
+    key_init: uniform
+    top_k: 1
+    embed_key: mean
+    pull_constraint: True
+    pull_constraint_coeff: 0.1
+  num_emas: 0
+  debug: False

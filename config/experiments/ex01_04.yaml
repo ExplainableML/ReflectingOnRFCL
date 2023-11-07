@@ -1,0 +1,16 @@
+# @package _global_
+
+defaults:
+  - vit_lora_pool
+  - _self_
+
+wandb:
+  notes: "Testing a random key for PoolLoRA"
+
+experiment: "ex01_04"
+
+
+hydra:
+  sweeper:
+    params:
+      module.pet_kwargs.embed_key: mean,random

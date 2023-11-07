@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import wandb
+import os
 from omegaconf import DictConfig, OmegaConf
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,11 +14,13 @@ from .module import Module, ModuleConf
 from .trainer import Trainer, TrainerConf
 
 FLAGS = flags.FLAGS
-flags.DEFINE_string("config", "", "config file name")
-flags.DEFINE_string("config_dir", "config", "config directory")
-flags.DEFINE_bool("print_config", False, "print config and exit")
-flags.DEFINE_bool("evaluate", False, "evaluate mode")
-flags.DEFINE_bool("debug", False, "debug mode")
+flags.DEFINE_bool("m", True, "multirun")
+flags.DEFINE_string("config-name", "", "config name")
+#flags.DEFINE_string("config", "", "config file name")
+#flags.DEFINE_string("config_dir", "config", "config directory")
+#flags.DEFINE_bool("print_config", False, "print config and exit")
+#flags.DEFINE_bool("evaluate", False, "evaluate mode")
+#flags.DEFINE_bool("debug", False, "debug mode")
 
 
 @dataclass
@@ -29,6 +32,7 @@ class Conf(TrainerConf):
 class App:
     def __init__(
         self,
+        config: DictConfig,
         trainer_cls: Type[Trainer] = Trainer,
         datamodule_cls: Type[DataModule] = DataModule,
         module_cls: Type[Module] = Module,
@@ -36,6 +40,7 @@ class App:
         root: Path = Path.cwd(),
         **kwargs,
     ):
+        self.config = config
         self.trainer_cls = trainer_cls
         self.datamodule_cls = datamodule_cls
         self.module_cls = module_cls
@@ -43,24 +48,17 @@ class App:
         self.root = root
         self.kwargs = kwargs
 
-    def main(self, argv):
-        kwargs = dict(
-            root=self.root / FLAGS.config_dir,
-            name=FLAGS.config,
-            argv=argv[1:],
-            structure=self.config_cls(),
-            print_exit=FLAGS.print_config,
-            log_dir=self.root / "logs",
-        )
-        config, args = build_config(**kwargs)
-        if not FLAGS.debug:
-            wandb.init(project="Prompt-based CL", config=OmegaConf.to_container(config, resolve=True, throw_on_missing=True))
-            wandb.run.name = f"{config.module.pet_cls}"
-        datamodule = self.datamodule_cls(config.data)
-        module = self.module_cls(config.module)
-        trainer = self.trainer_cls(config, args.log_dir, **self.kwargs)
+    def main(self, args):
+        if not self.config.module.debug:
+            wandb.init(project=self.config.wandb.project,
+                       notes=self.config.wandb.notes,
+                       config=OmegaConf.to_container(self.config, resolve=True, throw_on_missing=True))
+            wandb.run.name = f"{self.config.module.pet_cls}"
+        datamodule = self.datamodule_cls(self.config.data)
+        module = self.module_cls(self.config.module)
+        trainer = self.trainer_cls(self.config, os.getcwd(), **self.kwargs)
         trainer.attach(module, datamodule)
-        trainer.run(mode="eval" if FLAGS.evaluate else "train")
+        trainer.run(mode="eval" if self.config.evaluate else "train")
 
     def run(self):
         app.run(self.main)

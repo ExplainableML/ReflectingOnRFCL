@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import wandb
 import copy
-from absl import logging, flags
+from absl import logging
 from omegaconf import DictConfig
 from omegaconf import OmegaConf as oc
 from torch.nn.parallel import DistributedDataParallel
@@ -44,6 +44,7 @@ class ModuleConf:
     eval_every_n_epoch: int = 1
     log_every_n_step: int = 10
     summary_depth: int = 5
+    debug: bool = False
 
 
 class Module(ModuleABC):
@@ -164,9 +165,6 @@ class Module(ModuleABC):
             if next_epoch % interval == 0 or next_epoch == self.cfg.num_epochs:
                 self.evaluate(getattr(self, "val_loader", None))
                 self.trainer.save_checkpoint()
-            if self.global_rank == 0:
-                kwargs = {"epoch": next_epoch}
-                self.logger.write_scalars(self.global_step, kwargs)
             self.post_train_epoch()
 
         if self.global_rank == 0 and self.datamodule.memory is not None:
@@ -217,10 +215,11 @@ class Module(ModuleABC):
                 msg += f" | lr: {self.optimizer.param_groups[0]['lr']:.8f}"
                 logging.info(msg)
                 loss_dict = {f"loss/{k}": v for k, v in loss_dict.items()}
-                if self.global_rank == 0:
-                    self.logger.write_scalars(self.global_step, loss_dict)
             self.global_step += 1
             self.post_train_step()
+
+            if self.cfg.debug:
+                break
 
     def pre_eval_epoch(self):
         self.model.eval()
@@ -244,6 +243,9 @@ class Module(ModuleABC):
                 output_local = output[sel][:, t_range]
                 target_local = target[sel] - t_range[0]
                 self.val_task_local_accs[t].update(output_local, target_local)
+
+            if self.cfg.debug:
+                break
 
     def eval_step(self, batch, batch_idx):
         return self(batch[0])
@@ -284,7 +286,7 @@ class Module(ModuleABC):
             **{f"Global Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_accs)},
             **{f"Local Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_local_accs)},
         }
-        if not flags.FLAGS.debug: wandb.log(wb_log)
+        if not self.cfg.debug: wandb.log(wb_log)
 
     def configure_optimizer(
         self, *modules: List[nn.Module]

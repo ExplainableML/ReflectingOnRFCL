@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import torch
-from absl import flags, logging
+import wandb
+from absl import logging
 from omegaconf import OmegaConf as oc
 
 
@@ -60,13 +61,19 @@ class Trainer(TrainerABC):
         self.log_dir = Path(self.base_dir) / f"task_{task_id}"
         self.ckpt_dir = self.log_dir / "checkpoints"
 
-        if self.is_global_zero:
+        if self.is_global_zero and self.cfg.checkpoint:
             self.ckpt_dir.mkdir(parents=True, exist_ok=True)
             logging.get_absl_handler().use_absl_log_file("log", self.log_dir)
-            self.module.logger = TensorboardWriter(self.log_dir)
             self.save_config()
 
         self.module.setup()
+
+        if self.module.cfg.pet_cls == "PoolLoRA":
+            print("Logging pool keys to wandb...")
+            keys = [[[key.cpu().tolist()] for key in pet.pool_keys.data] for pet in self.module.pets]
+            for b, block in enumerate(keys):
+                wandb.log({f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"])})
+
         self.module.current_epoch, self.module.global_step = 0, 0
         if task_id == self.start_task and self.cfg.checkpoint:
             self.load_checkpoint()
@@ -99,10 +106,10 @@ class Trainer(TrainerABC):
         torch.backends.cudnn.benchmark = self.cfg.benchmark
         torch.backends.cudnn.deterministic = self.cfg.deterministic
 
-        flags.FLAGS.alsologtostderr = True
-        flags.FLAGS.showprefixforinfo = False
+        self.cfg.alsologtostderr = True
+        self.cfg.showprefixforinfo = False
         if not self.is_global_zero:
-            flags.FLAGS.verbosity = -1000  # disable logging
+            self.cfg.verbosity = -1000  # disable logging
             Path(self.base_dir).rmdir()  # ddp launch issue
         self.base_dir = self.broadcast(self.base_dir)  # ddp launch issue
 
