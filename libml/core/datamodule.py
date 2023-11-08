@@ -121,7 +121,7 @@ class DataModule(DataModuleABC):
             raise NotImplementedError
 
         dataset = self.scenario_train[self.current_task]
-        if with_memory and self.memory is not None and self.current_task > 0:
+        if with_memory and self.memory is not None and self.current_task > 0 and self.cfg.memory.algo_name != "gdumb":
             dataset = deepcopy(dataset)
             memset_args = (self.scenario_train, self.current_task)
             dataset.concat(self.memory.to_dataset(*memset_args))

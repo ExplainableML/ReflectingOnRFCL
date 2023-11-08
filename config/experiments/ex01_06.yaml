@@ -1,0 +1,15 @@
+# @package _global_
+
+defaults:
+  - vit_gdumb
+  - _self_
+
+wandb:
+  notes: "GDumb baseline"
+
+experiment: "ex01_06"
+
+hydra:
+  sweeper:
+    params:
+      data.memory.max_size: 500,1000,5000

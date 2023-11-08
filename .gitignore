@@ -133,4 +133,6 @@ dmypy.json
 logs/
 /data
 sandbox/
+outputs/
+wandb/
 ```

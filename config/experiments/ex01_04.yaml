@@ -13,4 +13,4 @@ experiment: "ex01_04"
 hydra:
   sweeper:
     params:
-      module.pet_kwargs.embed_key: mean,random
+      module.pet_kwargs.embed_key: random

@@ -145,6 +145,7 @@ class KVLoRAPool(nn.Module):
         self.use_key = use_key
         self.top_k = top_k
         self.embed_key = embed_key
+        self.current_task = 0
 
         if self.pool_size:
             self.A_pool = nn.ParameterList(
@@ -198,6 +199,8 @@ class KVLoRAPool(nn.Module):
             input_key = torch.max(input, dim=1)[0] + 2 * torch.mean(input, dim=1)
         elif self.embed_key == 'random':
             input_key = torch.randn(b, c).to(input.device)
+        elif self.embed_key == 'oracle':
+            input_key = torch.zeros(b, c).to(input.device)
         else:
             raise NotImplementedError
 
@@ -206,6 +209,10 @@ class KVLoRAPool(nn.Module):
 
         similarity = torch.matmul(input_key_norm, pool_keys_norm.T)
         _, idxs = torch.topk(similarity, self.top_k, dim=1)
+        # if embed_key is oracle select always the key of the current task
+        if self.embed_key == 'oracle':
+            idxs = torch.zeros_like(idxs)
+            idxs[:, 0] = self.current_task
 
         if self.pool_size:
             weight = torch.zeros(b, *module.weight.shape).to(input.device)

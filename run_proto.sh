@@ -9,4 +9,4 @@
 #SBATCH --array=1
 
 
-python main.py --config-name vit_lora_pool
+python main.py --config-name vit_gdumb

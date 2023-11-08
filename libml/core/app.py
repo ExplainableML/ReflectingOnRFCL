@@ -52,7 +52,8 @@ class App:
         if not self.config.module.debug:
             wandb.init(project=self.config.wandb.project,
                        notes=self.config.wandb.notes,
-                       config=OmegaConf.to_container(self.config, resolve=True, throw_on_missing=True))
+                       config=OmegaConf.to_container(self.config, resolve=True, throw_on_missing=True),
+                       settings=wandb.Settings(_service_wait=300))
             wandb.run.name = f"{self.config.module.pet_cls}"
         datamodule = self.datamodule_cls(self.config.data)
         module = self.module_cls(self.config.module)

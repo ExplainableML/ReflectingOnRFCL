@@ -101,6 +101,9 @@ class Module(ModuleABC):
 
         #if self.cfg.pet_cls.startswith('LAE'):
         self.model.head.append(self.datamodule.num_new_classes)
+        if self.cfg.pet_cls == "PoolLoRA" and self.cfg.pet_kwargs.embed_key == "oracle" and self.current_task > 0:
+            for pet in self.pets:
+                pet.current_task = self.current_task
         self.model.to(self.device).train()
 
         n_tasks = self.current_task + 1
@@ -148,31 +151,37 @@ class Module(ModuleABC):
     def run(self, mode: str = "train"):
         if mode == "eval":
             return self.evaluate()
-
-        loader = self.trainer.setup_dataloaders(self.train_loader)
+        elif mode == "memtrain":
+            loader = self.datamodule.memory.get_data_loader(self.datamodule.cfg.dataloader.batch_size)
+        else:
+            loader = self.trainer.setup_dataloaders(self.train_loader)
         num_batches = len(loader)
 
         self.train()
         num_epochs = self.cfg.num_epochs
         for self.current_epoch in range(self.current_epoch, num_epochs):
-            self.pre_train_epoch()
-            self.train_epoch(loader, num_batches)
-            if self.cfg.schedule_unit == "epoch":
-                self.scheduler.step()
+            if not self.cfg.pet_cls == "GDumb" or mode == "memtrain":
+                self.pre_train_epoch()
+                self.train_epoch(loader, num_batches)
+                if self.cfg.schedule_unit == "epoch":
+                    self.scheduler.step()
 
-            next_epoch = self.current_epoch + 1
-            interval = self.cfg.eval_every_n_epoch
-            if next_epoch % interval == 0 or next_epoch == self.cfg.num_epochs:
-                self.evaluate(getattr(self, "val_loader", None))
-                self.trainer.save_checkpoint()
-            self.post_train_epoch()
+                next_epoch = self.current_epoch + 1
+                interval = self.cfg.eval_every_n_epoch
+                if next_epoch % interval == 0 or next_epoch == self.cfg.num_epochs:
+                    self.evaluate(getattr(self, "val_loader", None))
+                    #self.trainer.save_checkpoint()
+                self.post_train_epoch()
 
-        if self.global_rank == 0 and self.datamodule.memory is not None:
-            model = self.model.clone(freeze=True).eval()
-            model.head.feature_mode = True
-            kwargs = dict(mock_test=True, with_memory=False)
-            loader_train = self.datamodule.train_dataloader(**kwargs)
-            self.datamodule.memory.update(model, loader_train)
+        if self.global_rank == 0 and self.datamodule.memory is not None and mode != "memtrain":
+            if self.cfg.pet_cls == "GDumb":
+                self.datamodule.memory.update(loader)
+            else:
+                model = self.model.clone(freeze=True).eval()
+                model.head.feature_mode = True
+                kwargs = dict(mock_test=True, with_memory=False)
+                loader_train = self.datamodule.train_dataloader(**kwargs)
+                self.datamodule.memory.update(model, loader_train)
 
     def train_epoch(self, loader, num_batches):
         nt = len(str(self.datamodule.scenario_train.nb_tasks - 1))
@@ -281,10 +290,18 @@ class Module(ModuleABC):
             render(self.val_task_local_accs),
         )
 
+        if self.cfg.pet_cls == "PoolLoRA":
+            print("Logging pool keys to wandb...")
+            keys = [[[key.cpu().tolist()] for key in pet.pool_keys.data] for pet in self.pets]
+            key_dict = {f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"]) for b, block in enumerate(keys)}
+        else:
+            key_dict = {}
+
         wb_log = {
             "Global Acc": self.val_acc.compute() * 100,
             **{f"Global Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_accs)},
             **{f"Local Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_local_accs)},
+            **key_dict
         }
         if not self.cfg.debug: wandb.log(wb_log)
 

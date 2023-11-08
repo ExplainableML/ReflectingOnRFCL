@@ -68,12 +68,6 @@ class Trainer(TrainerABC):
 
         self.module.setup()
 
-        if self.module.cfg.pet_cls == "PoolLoRA":
-            print("Logging pool keys to wandb...")
-            keys = [[[key.cpu().tolist()] for key in pet.pool_keys.data] for pet in self.module.pets]
-            for b, block in enumerate(keys):
-                wandb.log({f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"])})
-
         self.module.current_epoch, self.module.global_step = 0, 0
         if task_id == self.start_task and self.cfg.checkpoint:
             self.load_checkpoint()
@@ -123,3 +117,6 @@ class Trainer(TrainerABC):
             self.run_task(mode)
             if mode == "eval":
                 break
+        if self.module.cfg.pet_cls == "GDumb":
+            #self.setup_task()
+            self.run_task('memtrain')

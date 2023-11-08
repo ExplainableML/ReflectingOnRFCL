@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from omegaconf import OmegaConf as oc
 
-from .base import Memory
+from .base import Memory, SampleMemory
 from .herding import Herding
 
 
@@ -19,6 +19,11 @@ class MemoryConf:
 def create_memory(cfg: MemoryConf):
     kwargs = oc.to_container(cfg)
     algo_name = kwargs.pop("algo_name")
-    if algo_name not in ["herding"]:
+    if algo_name not in ["herding", "gdumb"]:
         raise KeyError(f"Unknown memory algo name: {algo_name}")
-    return Herding(**kwargs)
+    if algo_name == "herding":
+        return Herding(**kwargs)
+    elif algo_name == "gdumb":
+        return SampleMemory(**kwargs)
+    else:
+        raise NotImplementedError

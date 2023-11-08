@@ -232,7 +232,10 @@ class MyModule(Module):
     def train_step(
         self, batch, batch_idx
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        num_old_classes = self.datamodule.num_old_classes
+        if self.cfg.pet_cls == 'GDumb':
+            num_old_classes = 0
+        else:
+            num_old_classes = self.datamodule.num_old_classes
         if self.cfg.pet_cls.startswith("L2P") or self.cfg.pet_cls.startswith("DP"):
             with torch.no_grad():
                 if self.query_function is not None:
