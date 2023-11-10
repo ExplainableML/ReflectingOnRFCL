@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import hydra
+import math
 from omegaconf import DictConfig
 import torch
 import torch.nn as nn
@@ -16,7 +17,7 @@ from torchmetrics import Accuracy
 
 from libml.core import App, Conf, DataModule, Module, ModuleConf
 from libml.data import build_imagenet_transform
-from libml.model.pet import Adapter, Conv2dAdapter, KVLoRA, Prefix, PromptPool, KVLoRAPool
+from libml.model.pet import Adapter, Conv2dAdapter, KVLoRA, Prefix, PromptPool, KVLoRAPool, KVVeRAPool
 from libml.model.utils import freeze, unfreeze
 #from libml.model.backbone.swin import SwinTransformer
 #from libml.model.backbone.convnext import ConvNeXt
@@ -121,7 +122,7 @@ class MyModule(Module):
             kwargs["embed_dim"] = embed_dim
             return nn.ModuleList([Adapter(**kwargs) for _ in range(n)])
 
-        if self.cfg.pet_cls.endswith("PoolLoRA"):
+        if self.cfg.pet_cls.startswith("Pool"):
             kwargs["in_features"] = embed_dim
             kwargs["out_features"] = embed_dim
             kwargs.pop('pull_constraint')
@@ -138,7 +139,18 @@ class MyModule(Module):
             pets = nn.ModuleList()
             for l in range(n):
                 kwargs["pool_size"] = pool_size[l]
-                pets.append(KVLoRAPool(**kwargs))
+                if self.cfg.pet_cls.endswith("LoRA"):
+                    pets.append(KVLoRAPool(**kwargs))
+                elif self.cfg.pet_cls.endswith("VeRA"):
+                    A = torch.zeros((kwargs['rank'], kwargs['in_features'])).to(self.device)
+                    B = torch.zeros((kwargs['out_features'], kwargs['rank'])).to(self.device)
+                    nn.init.kaiming_uniform_(A, a=math.sqrt(5))
+                    nn.init.kaiming_uniform_(B, a=math.sqrt(5))
+                    kwargs["A"] = A
+                    kwargs["B"] = B
+                    pets.append(KVVeRAPool(**kwargs))
+                else:
+                    raise NotImplementedError
             return pets
 
         if self.cfg.pet_cls.endswith("LoRA"):
@@ -190,7 +202,7 @@ class MyModule(Module):
                 self.model.backbone.blocks[b].attach_adapter(attn=pets[i])
             return
 
-        if self.cfg.pet_cls.endswith( "LoRA"):
+        if self.cfg.pet_cls.endswith("LoRA") or self.cfg.pet_cls.endswith("VeRA"):
             for i, b in enumerate(self.cfg.adapt_blocks):
                 self.model.backbone.blocks[b].attn.attach_adapter(qkv=pets[i])
             return
@@ -247,7 +259,10 @@ class MyModule(Module):
             logits = output['logits']
         else:
             output = None
-            logits = self(batch[0])
+            if self.cfg.model.head == "KMeansHead":
+                logits = self((batch[0], batch[1]))
+            else:
+                logits = self(batch[0])
         self.train_acc.update(logits, batch[1])
         logits = logits[:, num_old_classes:]
         target = batch[1] - num_old_classes
@@ -282,6 +297,9 @@ class MyModule(Module):
         pred_on, pred_off, pred_ens, gts = [], [], [], []
         for _, batch in enumerate(loader):
             input, target = batch[:2]
+            if self.cfg.pet_cls.startswith('Pool'):
+                for pet in self.pets:
+                    pet.current_task = batch[2]
             if self.cfg.pet_cls.startswith("L2P") or self.cfg.pet_cls.startswith("DP"):
                 if self.query_function is not None:
                     output = self.query_function(batch[0])
@@ -340,6 +358,8 @@ class MyModule(Module):
     def configure_optimizer(self, *_):
         if self.cfg.pet_cls in ["L2P", "DP"]:
             return super().configure_optimizer(self.model.head, self.model.backbone)
+        elif self.cfg.model.head == "KMeansHead" and self.cfg.pet_cls == "GDumb":
+            return super().configure_optimizer(self.model.backbone)
         else:
             return super().configure_optimizer(self.model.head, self.pets)
 

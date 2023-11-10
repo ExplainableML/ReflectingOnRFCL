@@ -1,0 +1,15 @@
+# @package _global_
+
+defaults:
+  - vit_lora_pool
+  - _self_
+
+wandb:
+  notes: "LoRA Pool with batchwise adaptation"
+
+experiment: "ex01_09"
+
+module:
+  pet_kwargs:
+    batchwise: True
+

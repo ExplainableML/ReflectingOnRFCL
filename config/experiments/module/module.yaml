@@ -1,6 +1,8 @@
 
 current_epoch: 0
 num_epochs: 5
+model:
+    head: DynamicSimpleHead
 optimizer:
     algo: Adam
     lr: 0.0028125

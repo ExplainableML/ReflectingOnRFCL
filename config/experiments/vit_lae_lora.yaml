@@ -1,5 +1,5 @@
 extends:
-  - ../base/cifar100_order1.yaml
+  - ../base/imagener-r_order1.yaml
 module:
   model:
     backbone: ViT-B_16_lae

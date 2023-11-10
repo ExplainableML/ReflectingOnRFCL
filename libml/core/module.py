@@ -200,7 +200,8 @@ class Module(ModuleABC):
             with self.trainer.no_backward_sync(self.model_wrap, skip_sync):
                 with self.autocast():
                     loss, loss_dict = self.train_step(batch, batch_idx)
-                self.backward(loss / na)
+                if not self.cfg.model.head == "KMeansHead":
+                    self.backward(loss / na)
 
             if (batch_idx + 1) % na == 0:
                 if self.cfg.clip_grad_norm > 0:
@@ -209,8 +210,10 @@ class Module(ModuleABC):
                 if self.cfg.clip_grad_value > 0:
                     args = (self.parameters(), self.cfg.clip_grad_value)
                     nn.utils.clip_grad_value_(params, *args)
-                self.optimizer.step()
-                self.optimizer.zero_grad()
+
+                if not self.cfg.model.head == "KMeansHead":
+                    self.optimizer.step()
+                    self.optimizer.zero_grad()
 
             if self.cfg.schedule_unit == "step":
                 self.scheduler.step()
@@ -290,18 +293,24 @@ class Module(ModuleABC):
             render(self.val_task_local_accs),
         )
 
-        if self.cfg.pet_cls == "PoolLoRA":
+        if self.cfg.pet_cls.startswith("Pool"):
             print("Logging pool keys to wandb...")
             keys = [[[key.cpu().tolist()] for key in pet.pool_keys.data] for pet in self.pets]
             key_dict = {f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"]) for b, block in enumerate(keys)}
         else:
             key_dict = {}
 
+        if self.cfg.pet_cls == "GDumb":
+            stored_labels = {'mem_labels': self.datamodule.memory.labels}
+        else:
+            stored_labels = {}
+
         wb_log = {
             "Global Acc": self.val_acc.compute() * 100,
             **{f"Global Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_accs)},
             **{f"Local Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_local_accs)},
-            **key_dict
+            **key_dict,
+            **stored_labels,
         }
         if not self.cfg.debug: wandb.log(wb_log)
 

@@ -543,6 +543,8 @@ class VisionTransformer(nn.Module):
         return x
 
     def forward(self, x):
+        if isinstance(x, tuple):
+            x = x[0]
         x = self.forward_features(x)  # shape: B N C
         return x
 

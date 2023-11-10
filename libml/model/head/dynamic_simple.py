@@ -14,8 +14,9 @@ class DynamicSimpleHead(SimpleHead):
         bias: bool = True,
         pool: nn.Module = nn.AdaptiveAvgPool2d(1),
         neck: nn.Module = nn.Identity(),
+        two_layer: bool = False,
     ):
-        super().__init__(num_classes, num_features, bias, pool, neck)
+        super().__init__(num_classes, num_features, bias, pool, neck, two_layer)
 
     @property
     def embeddings(self):

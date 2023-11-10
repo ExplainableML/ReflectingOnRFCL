@@ -1,0 +1,19 @@
+# @package _global_
+
+defaults:
+  - vit_lora_pool
+  - _self_
+
+wandb:
+  notes: "VeraPool Experiment"
+
+experiment: "ex01_11"
+
+module:
+  pet_cls: PoolVeRA
+  pet_kwargs:
+    d_init: 0.1
+    batchwise: True
+  debug: False
+
+accelerator: gpu

@@ -2,13 +2,17 @@
 
 defaults:
   - vit_lora_pool
+  - override data: imagenet-r_order1
   - _self_
 
 wandb:
   notes: "Ablation of the embed key in PoolLoRA"
 
+module:
+  optimizer:
+    lr: 0.00046875
 
 hydra:
   sweeper:
     params:
-      module.pet_kwargs.embed_key: mean,max,mean_max
+      module.pet_kwargs.embed_key: mean,mean_max

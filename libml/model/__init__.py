@@ -9,6 +9,7 @@ import torch.nn as nn
 from .avg_token import AvgToken
 from .backbone import vit_lae, vit_l2p, vit_dp
 from .head.dynamic_simple import DynamicSimpleHead
+from .head.kmeans import KMeansHead
 from .utils import freeze, unfreeze
 
 
@@ -45,11 +46,13 @@ class Model(nn.Module):
             self.head = nn.Identity()
 
     def forward(self, *args, **kwargs):
-        if self.cfg.backbone.endswith("lae"):
-            out = self.head(self.backbone(*args, **kwargs))
-        else:
-            out = self.backbone(*args, **kwargs)
+        out = self.backbone(*args, **kwargs)
+        if self.cfg.head == "KMeansHead":
+            out = self.head(out, *args)
+        elif self.cfg.backbone.endswith("l2p") or self.cfg.backbone.endswith("dp"):
             out['logits'] = self.head(out['x'])
+        else:
+            out = self.head(out)
         return out
 
     def create_backbone(self):
@@ -91,7 +94,10 @@ class Model(nn.Module):
             end = kwargs.pop("pool_end", -1)
             kwargs["pool"] = AvgToken(start=start, end=end)
 
-        return DynamicSimpleHead(**kwargs)
+        if self.cfg.head == "KMeansHead":
+            return KMeansHead(**kwargs)
+        else:
+            return DynamicSimpleHead(**kwargs)
 
     def freeze(self, *submodules: List[str]):
         return freeze(self, *submodules)

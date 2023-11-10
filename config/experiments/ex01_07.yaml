@@ -16,3 +16,10 @@ module:
     pull_constraint: False
   debug: False
   num_freeze_epochs: 0
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      module.pet_kwargs.batchwise: True,False

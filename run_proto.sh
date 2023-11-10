@@ -9,4 +9,4 @@
 #SBATCH --array=1
 
 
-python main.py --config-name vit_gdumb
+python main.py --config-name ex01_10

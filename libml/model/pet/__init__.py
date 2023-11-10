@@ -2,6 +2,7 @@
 
 from .adapter import Adapter, Conv2dAdapter
 from .lora import LinearLoRA, KVLoRA, Conv2dLoRA, KVLoRAPool
+from .vera import LinearVeRA, KVVeRA, KVVeRAPool
 from .prefix import Prefix
 from .prompt import Prompt
 from .prompt import PromptPool

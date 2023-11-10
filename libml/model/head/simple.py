@@ -14,12 +14,14 @@ class SimpleHead(nn.Module):
         bias: bool = True,
         pool: nn.Module = nn.AdaptiveAvgPool2d(1),
         neck: nn.Module = nn.Identity(),
+        two_layer: bool = False,
     ):
         super().__init__()
 
         self.num_classes = num_classes
         self.num_features = num_features
         self.bias = bias
+        self.two_layer = two_layer
 
         self.setup(pool, neck)
 
@@ -66,7 +68,16 @@ class SimpleHead(nn.Module):
     ):
         assert num_features > 0 and num_classes > 0
 
-        classifier = nn.Linear(num_features, num_classes, bias=bias)
-        self.weights_init(classifier)
+        if self.two_layer:
+            classifier = nn.Sequential(
+                nn.Linear(num_features, num_features, bias=bias),
+                nn.ReLU(inplace=True),
+                nn.Linear(num_features, num_classes, bias=bias),
+            )
+            self.weights_init(classifier[0])
+            self.weights_init(classifier[2])
+        else:
+            classifier = nn.Linear(num_features, num_classes, bias=bias)
+            self.weights_init(classifier)
 
         return classifier

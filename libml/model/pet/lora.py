@@ -136,6 +136,7 @@ class KVLoRAPool(nn.Module):
         embed_key: str = "input",
         rank: Union[int, Tuple[int]] = 5,
         scale: Union[None, float, Tuple[float, float]] = None,
+        batchwise: bool = False,
     ):
         super().__init__()
 
@@ -146,6 +147,7 @@ class KVLoRAPool(nn.Module):
         self.top_k = top_k
         self.embed_key = embed_key
         self.current_task = 0
+        self.batchwise = batchwise
 
         if self.pool_size:
             self.A_pool = nn.ParameterList(
@@ -211,10 +213,34 @@ class KVLoRAPool(nn.Module):
         _, idxs = torch.topk(similarity, self.top_k, dim=1)
         # if embed_key is oracle select always the key of the current task
         if self.embed_key == 'oracle':
-            idxs = torch.zeros_like(idxs)
-            idxs[:, 0] = self.current_task
+            assert self.top_k == 1
+            if isinstance(self.current_task, int):
+                idxs = torch.zeros_like(idxs)
+                idxs[:, 0] = self.current_task
+            else:
+                idxs = self.current_task.unsqueeze(1).long()
+                if idxs.shape[0] != input.shape[0]:
+                    idxs = torch.cat([idxs, torch.zeros(input.shape[0]-idxs.shape[0], 1).long().to(idxs.device)], dim=0)
 
-        if self.pool_size:
+        if self.batchwise:
+            prompt_id, id_counts = torch.unique(idxs, return_counts=True, sorted=True)
+            _, major_idx = torch.topk(id_counts, k=self.top_k)  # top_k
+            major_id = prompt_id[major_idx]  # top_k
+            idxs = major_id.expand(input.shape[0], -1)
+
+            weight = torch.zeros_like(module.weight)
+            for k in range(self.top_k):
+                lora_A = [self.A_pool[i][major_id[k]].squeeze(0) for i in range(2)]
+                lora_B = [self.B_pool[i][major_id[k]].squeeze(0) for i in range(2)]
+
+                items = zip(self.scale, lora_A, lora_B)
+                w = torch.cat([s(B @ A) for s, A, B in items], dim=0)
+                zeros = torch.zeros_like(module.weight)[: -w.shape[0]]
+                w = torch.cat([zeros, w], dim=0)
+                weight += w
+
+            output = F.linear(input, module.weight + weight, module.bias)
+        else:
             weight = torch.zeros(b, *module.weight.shape).to(input.device)
             for k in range(self.top_k):
                 lora_A = [self.A_pool[i][idxs[:, k]].squeeze(0) for i in range(2)]
@@ -225,13 +251,11 @@ class KVLoRAPool(nn.Module):
                 zeros = torch.zeros_like(weight)[:, : -w.shape[1]]
                 w = torch.cat([zeros, w], dim=1)
                 weight += w
-        else:
-            raise NotImplementedError
 
-        # TODO: find a more efficient way to do this
-        output = torch.zeros(b, n, c*3).to(input.device)
-        for i, x in enumerate(input):
-            output[i] = F.linear(x, module.weight + weight[i], module.bias)
+            # TODO: find a more efficient way to do this
+            output = torch.zeros(b, n, c*3).to(input.device)
+            for i, x in enumerate(input):
+                output[i] = F.linear(x, module.weight + weight[i], module.bias)
 
         batched_key_norm = pool_keys_norm[idxs]
         input_key_norm = input_key_norm.unsqueeze(1)  # B, 1, C

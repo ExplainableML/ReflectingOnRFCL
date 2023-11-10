@@ -120,3 +120,4 @@ class Trainer(TrainerABC):
         if self.module.cfg.pet_cls == "GDumb":
             #self.setup_task()
             self.run_task('memtrain')
+

@@ -5,7 +5,7 @@ defaults:
   - _self_
 
 seed_everything: 1
-accelerator: cpu
+accelerator: gpu
 strategy: null
 alsologtostderr: True
 showprefixforinfo: False
