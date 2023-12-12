@@ -1,0 +1,21 @@
+# @package _global_
+
+defaults:
+  - vit_l2p
+  - _self_
+
+wandb:
+  notes: "L2P baseline"
+
+experiment: "ex01_21"
+
+module:
+  debug: False
+
+accelerator: gpu
+
+
+hydra:
+  sweeper:
+    params:
+      seed_everything: 1 #,2,3,4,5,6

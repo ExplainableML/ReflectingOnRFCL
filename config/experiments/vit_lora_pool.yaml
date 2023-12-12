@@ -35,6 +35,8 @@ module:
     embed_key: mean
     pull_constraint: True
     pull_constraint_coeff: 0.1
+    push_constraint: False
+    push_constraint_coeff: 0.1
     batchwise: False
   num_emas: 0
   debug: False

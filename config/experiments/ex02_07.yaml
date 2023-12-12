@@ -1,0 +1,38 @@
+# @package _global_
+
+defaults:
+  - vit_l2p
+  - _self_
+
+wandb:
+  notes: "Random prompt generation sanity check"
+
+experiment: "ex02_07"
+
+module:
+  debug: False
+  model:
+    backbone_kwargs:
+      prompt_pool: False
+      pool_size: 0
+      prompt_length: 25
+      prompt_init: generate
+      top_k: 0
+      head_type: token
+      pg_kwargs:
+        num_layers: 1
+        num_heads: 3
+        mlp_ratio: 3
+        use_features: random
+      pg_input_layer: 1
+  pet_kwargs:
+    pull_constraint: False
+    embed_key: generate
+  num_freeze_epochs: 0
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      seed_everything: 2,3,4,5,6

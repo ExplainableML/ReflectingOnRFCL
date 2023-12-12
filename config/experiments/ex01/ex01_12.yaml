@@ -17,3 +17,8 @@ module:
     pool_size: 1
     pull_constraint: False
   debug: False
+
+hydra:
+  sweeper:
+    params:
+      seed_everything: 2,3,4,5,6

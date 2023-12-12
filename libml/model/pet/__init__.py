@@ -7,3 +7,5 @@ from .prefix import Prefix
 from .prompt import Prompt
 from .prompt import PromptPool
 from .prompt import EPrompt
+from .prompt import PromptL2P
+from .prompt_generator import PromptGenerator

@@ -41,7 +41,7 @@ from timm.models.helpers import build_model_with_cfg, resolve_pretrained_cfg, na
 from timm.models.layers import PatchEmbed, Mlp, DropPath, trunc_normal_, lecun_normal_
 from timm.models.registry import register_model
 
-from ..pet import PromptPool
+from ..pet import PromptPool, PromptL2P, PromptGenerator
 
 _logger = logging.getLogger(__name__)
 
@@ -335,8 +335,8 @@ class VisionTransformer(nn.Module):
             class_token=True, no_embed_class=False, fc_norm=None, drop_rate=0., attn_drop_rate=0., drop_path_rate=0.,
             weight_init='', embed_layer=PatchEmbed, norm_layer=None, act_layer=None, block_fn=Block,
             prompt_length=None, embedding_key='cls', prompt_init='uniform', prompt_pool=False, prompt_key=False,
-            pool_size=None,
-            top_k=None, batchwise_prompt=False, prompt_key_init='uniform', head_type='token', use_prompt_mask=False, ):
+            pool_size=None, top_k=None, batchwise_prompt=False, prompt_key_init='uniform', head_type='token',
+            use_prompt_mask=False, add_query=False, pg_kwargs=None, pg_input_layer=None, ):
         """
         Args:
             img_size (int, tuple): input image size
@@ -384,21 +384,37 @@ class VisionTransformer(nn.Module):
 
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim)) if class_token else None
         embed_len = num_patches if no_embed_class else num_patches + self.num_prefix_tokens
-        if prompt_length is not None and pool_size is not None and prompt_pool:
-            embed_len += prompt_length * top_k
+        if prompt_length is not None:
+            if pool_size is not None and prompt_pool:
+                embed_len += prompt_length * top_k
+            else:
+                embed_len += prompt_length
+        if add_query:
+            assert prompt_pool
+            embed_len += 1
+        self.embed_len = embed_len
         self.pos_embed = nn.Parameter(torch.randn(1, embed_len, embed_dim) * .02)
         self.pos_drop = nn.Dropout(p=drop_rate)
 
         self.prompt_pool = prompt_pool
+        self.prompt_init = prompt_init
+        self.pg_input_layer = pg_input_layer
         self.head_type = head_type
         self.use_prompt_mask = use_prompt_mask
 
-        if prompt_length is not None and pool_size is not None and prompt_pool:
-            self.prompt = PromptPool(length=prompt_length, embed_dim=embed_dim, embedding_key=embedding_key,
+        if prompt_length is not None:
+            if pool_size is not None and prompt_pool:
+                self.prompt = PromptPool(length=prompt_length, embed_dim=embed_dim, embedding_key=embedding_key,
                                  prompt_init=prompt_init,
                                  prompt_pool=prompt_pool, prompt_key=prompt_key, pool_size=pool_size, top_k=top_k,
                                  batchwise_prompt=batchwise_prompt,
-                                 prompt_key_init=prompt_key_init, )
+                                 prompt_key_init=prompt_key_init, add_query=add_query)
+            elif prompt_init == 'generate':
+                self.prompt = PromptGenerator(length=prompt_length, embed_length=embed_len, embed_dim=embed_dim,
+                                              **pg_kwargs)
+                logging.info(f"==> prompt-gen:\n{self.prompt}")
+            else:
+                self.prompt = PromptL2P(length=prompt_length, embed_dim=embed_dim, prompt_init=prompt_init)
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         self.blocks = nn.Sequential(*[
@@ -478,7 +494,19 @@ class VisionTransformer(nn.Module):
                     prompt_mask = None
             else:
                 prompt_mask = None
-            res = self.prompt(x, prompt_mask=prompt_mask, cls_features=cls_features)
+            if self.prompt_init == 'generate':
+                pad_len = self.embed_len - x.shape[1]
+                pad_x = torch.cat((torch.zeros(x.shape[0], pad_len, x.shape[-1]).to(x.device), x), dim=1)
+                pad_f = pad_x + self.pos_embed
+                f = pad_f[:, pad_len:, :]
+                if isinstance(self.pg_input_layer, int):
+                    for i in range(self.pg_input_layer):
+                        f = self.blocks[i](f)
+                elif self.pg_input_layer == 'cls' and cls_features is not None:
+                    f = cls_features
+                res = self.prompt(x, f)
+            else:
+                res = self.prompt(x, prompt_mask=prompt_mask, cls_features=cls_features)
             self.total_prompt_len = res['total_prompt_len']
             x = res['prompted_embedding']
         else:

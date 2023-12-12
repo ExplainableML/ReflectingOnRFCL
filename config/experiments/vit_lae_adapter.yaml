@@ -1,5 +1,23 @@
-extends:
-  - ../base/cifar100_order1.yaml
+defaults:
+  - data: cifar100_order1
+  - module: module
+  - wandb: wandb
+  - _self_
+
+seed_everything: 1
+accelerator: gpu
+strategy: null
+alsologtostderr: True
+showprefixforinfo: False
+verbosity: 0
+devices: 1
+num_nodes: 1
+precision: 32
+benchmark: True
+deterministic: True
+checkpoint: False
+evaluate: False
+
 module:
   model:
     backbone: ViT-B_16_lae

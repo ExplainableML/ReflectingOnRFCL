@@ -14,7 +14,7 @@ module:
     head: KMeansHead
     head_kwargs:
       top_k: 20
-      mem_size: 5000
+      mem_size: 30000
       num_classes: 100
   debug: False
   num_epochs: 1
@@ -24,4 +24,4 @@ accelerator: gpu
 data:
   memory:
     algo_name: gdumb
-    max_size: 5000
+    max_size: 30000

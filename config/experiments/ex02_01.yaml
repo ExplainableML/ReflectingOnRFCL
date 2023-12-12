@@ -1,0 +1,15 @@
+# @package _global_
+
+defaults:
+  - vit_prompt
+  - _self_
+
+wandb:
+  notes: "Initial test of a Prompted Vision Transformer"
+
+experiment: "ex02_01"
+
+module:
+  debug: False
+
+accelerator: gpu

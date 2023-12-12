@@ -1,0 +1,24 @@
+# @package _global_
+
+defaults:
+  - vit_gdumb
+  - _self_
+
+wandb:
+  notes: "KMeans with perfect memory"
+
+experiment: "ex01_13"
+
+module:
+  model:
+    head: KMeansHead
+    head_kwargs:
+      top_k: 20
+      mem_size: 100000
+      num_classes: 100
+  debug: False
+  num_epochs: 1
+
+data:
+  memory:
+    max_size: 100000

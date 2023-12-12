@@ -10,10 +10,13 @@ wandb:
 experiment: "ex01_06"
 
 module:
-  optimizer:
-    lr: 0.00046875
+  debug: False
+
+data:
+  memory:
+    max_size: 30000
 
 hydra:
   sweeper:
     params:
-      data.memory.max_size: 5000
+      seed_everything: 2,3,4,5,6

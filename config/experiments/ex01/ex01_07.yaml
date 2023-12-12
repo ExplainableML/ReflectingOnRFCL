@@ -15,7 +15,7 @@ module:
     embed_key: oracle
     pull_constraint: False
   debug: False
-  num_freeze_epochs: 0
+  num_freeze_epochs: 1
 
 accelerator: gpu
 

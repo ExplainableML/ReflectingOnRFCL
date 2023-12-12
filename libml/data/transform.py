@@ -8,7 +8,7 @@ IMGNET_STD = [0.229, 0.224, 0.225]
 
 
 def build_imagenet_transform(
-    train: bool = True,
+    train: bool = True, query: bool = False,
     interpolation: T.InterpolationMode = T.InterpolationMode.BILINEAR,
     norm: bool = False,
 ):
@@ -17,11 +17,20 @@ def build_imagenet_transform(
         transforms.append(T.Normalize(mean=IMGNET_MEAN, std=IMGNET_STD))
 
     if train:
-        train_transforms = [
-            T.RandomResizedCrop(224, interpolation=interpolation),
-            T.RandomHorizontalFlip(),
-        ]
-        return train_transforms + transforms
+        if query:
+            train_transforms = [
+                #T.ToPILImage(),
+                T.RandomResizedCrop(224, interpolation=interpolation),
+                T.RandomHorizontalFlip(),
+                T.RandomRotation(15),
+            ]
+            return T.Compose(train_transforms)
+        else:
+            train_transforms = [
+                T.RandomResizedCrop(224, interpolation=interpolation),
+                T.RandomHorizontalFlip(),
+            ]
+            return train_transforms + transforms
 
     test_transforms = [
         T.Resize(256, interpolation=interpolation),

@@ -9,4 +9,4 @@
 #SBATCH --array=1
 
 
-python main.py --config-name ex01_10
+srun python main.py --config-name ex03_03

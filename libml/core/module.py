@@ -5,8 +5,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import List, Tuple, Union
 
+import timm
 import torch
 import torch.nn as nn
+import numpy as np
 import wandb
 import copy
 from absl import logging
@@ -26,6 +28,7 @@ from ..optim import (
     create_optimizer,
     create_scheduler,
 )
+from ..model.utils import freeze, unfreeze
 from ..utils.tensorboard import TensorboardWriter
 from .abc import DataModuleABC, ModuleABC, TrainerABC
 
@@ -68,8 +71,11 @@ class Module(ModuleABC):
         self.setup_model()
         optimizer, self.scheduler = self.configure_optimizer()
         self.model_wrap, self.optimizer = self.wrap(self.model, optimizer)
+        if self.cfg.model.adapt_query:
+            query_optimizer, self.query_scheduler = self.configure_optimizer(query=True)
+            self.query_function_wrap, self.query_optimizer = self.wrap(self.query_function, query_optimizer)
 
-        logging.info(f"==> model overview:\n{self.model}")
+        #logging.info(f"==> model overview:\n{self.model}")
 
         if self.cfg.summary_depth < 0 or not self.cfg.pet_cls.startswith('LAE'):
             return
@@ -90,16 +96,24 @@ class Module(ModuleABC):
     def setup_model(self):
         if self.model is None:
             self.model = Model(self.cfg.model)
-            #if self.cfg.pet_cls.startswith('LAE'):
+            # if self.cfg.pet_cls.startswith('LAE'):
             for task_id in range(self.current_task):
                 self.model.head.append(self.datamodule.num_classes_of(task_id))
-            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP'):
-                qf_conf = copy.deepcopy(self.cfg.model)
-                qf_conf.backbone_kwargs = {"num_classes": self.cfg.model.backbone_kwargs.num_classes}
-                self.query_function = Model(qf_conf, query=True)
+            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_kwargs.embed_key == "cls":
+                if self.cfg.model.adapt_query:
+                    self.query_function = Model(self.cfg.model, query=True)
+                else:
+                    self.query_function = timm.create_model('vit_base_patch16_224_in21k', pretrained=True, num_classes=100)
+                    self.query_function.head = torch.nn.Linear(768, 100)
+                    if self.cfg.model.query.endswith('ft'):
+                        fine_tune_checkpoint = torch.load('data/cifar100/cifar100_finetune.pt', map_location=torch.device('cpu'))
+                        fine_tune_checkpoint = {k.replace('module.', ''): v for k, v in fine_tune_checkpoint.items()}
+                        self.query_function.load_state_dict(fine_tune_checkpoint)
+                        logging.info(f"==> load fine tuned query function")
                 self.query_function.to(self.device).eval()
+                logging.info(f"==> query overview:\n{self.model}")
 
-        #if self.cfg.pet_cls.startswith('LAE'):
+        # if self.cfg.pet_cls.startswith('LAE'):
         self.model.head.append(self.datamodule.num_new_classes)
         if self.cfg.pet_cls == "PoolLoRA" and self.cfg.pet_kwargs.embed_key == "oracle" and self.current_task > 0:
             for pet in self.pets:
@@ -157,10 +171,29 @@ class Module(ModuleABC):
             loader = self.trainer.setup_dataloaders(self.train_loader)
         num_batches = len(loader)
 
+        if self.cfg.model.adapt_query:
+            if self.cfg.model.query.endswith('lae'):
+                unfreeze(self.query_pets)
+            elif self.cfg.model.query.endswith('l2p'):
+                unfreeze(self.query_function.backbone.prompt)
+            else:
+                raise NotImplementedError
+
+            for epoch in range(self.cfg.model.query_train_kwargs.num_epochs):
+                self.train_query_epoch(loader, num_batches)
+                self.evaluate_query(getattr(self, "val_loader", None))
+
+            if self.cfg.model.query.endswith('lae'):
+                freeze(self.query_pets)
+            elif self.cfg.model.query.endswith('l2p'):
+                freeze(self.query_function.backbone.prompt)
+            else:
+                raise NotImplementedError
+
         self.train()
         num_epochs = self.cfg.num_epochs
         for self.current_epoch in range(self.current_epoch, num_epochs):
-            if not self.cfg.pet_cls == "GDumb" or mode == "memtrain":
+            if not (self.cfg.pet_cls == "GDumb" and self.datamodule.memory.buffer_size < 100000) or mode == "memtrain":
                 self.pre_train_epoch()
                 self.train_epoch(loader, num_batches)
                 if self.cfg.schedule_unit == "epoch":
@@ -170,10 +203,10 @@ class Module(ModuleABC):
                 interval = self.cfg.eval_every_n_epoch
                 if next_epoch % interval == 0 or next_epoch == self.cfg.num_epochs:
                     self.evaluate(getattr(self, "val_loader", None))
-                    #self.trainer.save_checkpoint()
+                    # self.trainer.save_checkpoint()
                 self.post_train_epoch()
 
-        if self.global_rank == 0 and self.datamodule.memory is not None and mode != "memtrain":
+        if self.global_rank == 0 and self.datamodule.memory is not None and mode != "memtrain" and self.datamodule.memory.buffer_size < 100000:
             if self.cfg.pet_cls == "GDumb":
                 self.datamodule.memory.update(loader)
             else:
@@ -182,6 +215,25 @@ class Module(ModuleABC):
                 kwargs = dict(mock_test=True, with_memory=False)
                 loader_train = self.datamodule.train_dataloader(**kwargs)
                 self.datamodule.memory.update(model, loader_train)
+
+    def train_query_epoch(self, loader, num_batches):
+        self.query_optimizer.zero_grad()
+        super_batch = [[], []]
+        for batch_idx, batch in enumerate(loader):
+            super_batch[0].append(batch[0])
+            super_batch[1].append(batch[1])
+            if batch_idx % 1 != 0:
+                continue
+            else:
+                super_batch = [torch.cat(super_batch[0]), torch.cat(super_batch[1])]
+                loss = self.train_query_step(super_batch, batch_idx)
+                self.backward(loss)
+
+                self.query_optimizer.step()
+                self.query_optimizer.zero_grad()
+                super_batch = [[], []]
+                if self.cfg.debug:
+                    break
 
     def train_epoch(self, loader, num_batches):
         nt = len(str(self.datamodule.scenario_train.nb_tasks - 1))
@@ -236,6 +288,11 @@ class Module(ModuleABC):
     def pre_eval_epoch(self):
         self.model.eval()
 
+        if self.cfg.pet_cls.startswith('Pool'):
+            for pet in self.pets:
+                pet.log_key_stats = True
+                pet.mode = "eval"
+
     def eval_epoch(self, loader):
         task_ranges = []
         n_tasks = self.current_task + 1
@@ -266,6 +323,21 @@ class Module(ModuleABC):
         self.model.train()
 
     @torch.no_grad()
+    def evaluate_query(self, loader: DataLoader = None):
+        loader = self.val_loader if loader is None else loader
+        loader = self.trainer.setup_dataloaders(loader)
+
+        result = self.eval_query_epoch(loader)
+
+        wb_log = {'Query Fine Sep': result[0],
+                  'Query Coarse Sep': result[1]}
+
+        if not self.cfg.debug:
+            wandb.log(wb_log)
+        else:
+            print(wb_log)
+
+    @torch.no_grad()
     def evaluate(self, loader: DataLoader = None):
         loader = self.val_loader if loader is None else loader
         loader = self.trainer.setup_dataloaders(loader)
@@ -293,29 +365,73 @@ class Module(ModuleABC):
             render(self.val_task_local_accs),
         )
 
-        if self.cfg.pet_cls.startswith("Pool"):
+        if self.cfg.pet_cls.startswith("Pool") and self.cfg.pet_kwargs.log_key_stats:
             print("Logging pool keys to wandb...")
             keys = [[[key.cpu().tolist()] for key in pet.pool_keys.data] for pet in self.pets]
-            key_dict = {f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"]) for b, block in enumerate(keys)}
+            key_dict = {f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"]) for b, block in
+                        enumerate(keys)}
+
+            key_stats = {}
+            for b, pet in enumerate(self.pets):
+                pet_stats = pet.get_key_stats()
+                if pet_stats is not None:
+                    block_stats = [pet_stats['matched_keys']]
+                    columns = [f"matched_keys"]
+                    for k in range(self.cfg.pet_kwargs.pool_size):
+                        block_stats.append(pet_stats['matched_labels'][k])
+                        columns.append(f"matched_labels_key{k}")
+                        block_stats.append(pet_stats['matched_coarse'][k])
+                        columns.append(f"matched_coarse_key{k}")
+                    key_stats[f"key_stats_block{b}"] = wandb.Table(data=[block_stats], columns=columns)
+                    key_stats[f'Num Unique Keys B{b}'] = len(np.unique(pet_stats['matched_keys']))
+                    key_stats[f'Pull Constraint B{b}'] = pet.reduce_sim.item()
+                    key_stats[f'Push Constraint B{b}'] = pet.reduce_nkey_sim.item()
+            key_stats['Num Unique Keys'] = np.mean([key_stats[f'Num Unique Keys B{b}'] for b in range(len(self.pets))])
+            key_stats['Pull Constraint'] = np.mean([key_stats[f'Pull Constraint B{b}'] for b in range(len(self.pets))])
+            key_stats['Push Constraint'] = np.mean([key_stats[f'Push Constraint B{b}'] for b in range(len(self.pets))])
         else:
             key_dict = {}
+            key_stats = {}
 
-        if self.cfg.pet_cls == "GDumb":
+        if self.cfg.pet_cls == 'L2P':
+            prompt_stats = {}
+            labels = result[-1]
+            prompts = result[-2].mean(dim=1)
+            num_classes = torch.unique(labels).shape[0]
+            # compute prototype prompts for all classes
+            proto_prompts = torch.zeros(num_classes, prompts.shape[-1])
+            for c in range(num_classes):
+                proto_prompts[c] = prompts[labels == c].mean(dim=0)
+            global_proto_prompt = proto_prompts.mean(dim=0)
+            # expand the global prompt to the same size as the prototype prompts
+            global_proto_prompt = global_proto_prompt.expand_as(prompts)
+            # compute similarity of prompts to prototypes
+            prompt_stats['Prompt Similarity'] = torch.cosine_similarity(prompts, proto_prompts[labels], dim=1).mean()
+            prompt_stats['Global Prompt Similarity'] = torch.cosine_similarity(prompts, global_proto_prompt, dim=1).mean()
+        else:
+            prompt_stats = {}
+
+        if self.cfg.pet_cls == "GDumb" and hasattr(self.datamodule.memory, 'labels'):
             stored_labels = {'mem_labels': self.datamodule.memory.labels}
         else:
             stored_labels = {}
 
         wb_log = {
-            "Global Acc": self.val_acc.compute() * 100,
-            **{f"Global Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_accs)},
-            **{f"Local Acc T{t+1}": acc.compute() * 100 for t, acc in enumerate(self.val_task_local_accs)},
+            "Global Acc": float(self.val_acc.compute() * 100),
+            **{f"Global Acc T{t + 1}": float(acc.compute() * 100) for t, acc in enumerate(self.val_task_accs)},
+            **{f"Local Acc T{t + 1}": float(acc.compute() * 100) for t, acc in enumerate(self.val_task_local_accs)},
             **key_dict,
             **stored_labels,
+            **key_stats,
+            **prompt_stats,
         }
-        if not self.cfg.debug: wandb.log(wb_log)
+        if not self.cfg.debug:
+            wandb.log(wb_log)
+        else:
+            print(wb_log)
 
     def configure_optimizer(
-        self, *modules: List[nn.Module]
+            self, *modules: List[nn.Module]
     ) -> Tuple[Optimizer, LRScheduler]:
         modules = modules if modules else [self.model]
         optimizer = create_optimizer(self.cfg.optimizer, *modules)

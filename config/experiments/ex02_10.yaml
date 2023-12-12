@@ -1,0 +1,36 @@
+# @package _global_
+
+defaults:
+  - vit_l2p
+  - _self_
+
+wandb:
+  notes: "Prompt Diversity Test"
+
+experiment: "ex02_10"
+
+module:
+  debug: True
+  model:
+    backbone_kwargs:
+      prompt_pool: False
+      pool_size: 0
+      prompt_length: 25
+      prompt_init: generate
+      top_k: 0
+      head_type: token
+      pg_kwargs:
+        num_layers: 2
+        num_heads: 6
+        mlp_ratio: 2
+        use_features: all
+      pg_input_layer: 3
+  pet_kwargs:
+    pull_constraint: False
+    embed_key: generate
+
+accelerator: gpu
+
+
+
+

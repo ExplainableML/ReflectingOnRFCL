@@ -23,6 +23,7 @@ _BACKBONE = {
 @dataclass
 class ModelConf:
     backbone: str = "ViT-B_16_lae"
+    head: str = "DynamicSimpleHead"
     backbone_kwargs: Dict[str, Any] = field(default_factory=lambda: {})
     head_kwargs: Dict[str, Any] = field(default_factory=lambda: {})
     freeze: List[str] = field(default_factory=lambda: ["blocks", "patch_embed", "cls_token", "norm", "pos_embed"])
@@ -36,6 +37,8 @@ class Model(nn.Module):
         super().__init__()
 
         self.cfg = cfg
+        self.model_name = cfg.backbone if not query else cfg.query
+        self.model_kwargs = cfg.backbone_kwargs if not query else cfg.query_kwargs
         self.setup(query)
 
     def setup(self, query):
@@ -49,32 +52,32 @@ class Model(nn.Module):
         out = self.backbone(*args, **kwargs)
         if self.cfg.head == "KMeansHead":
             out = self.head(out, *args)
-        elif self.cfg.backbone.endswith("l2p") or self.cfg.backbone.endswith("dp"):
+        elif self.model_name.endswith("l2p") or self.model_name.endswith("dp"):
             out['logits'] = self.head(out['x'])
         else:
             out = self.head(out)
         return out
 
     def create_backbone(self):
-        if self.cfg.backbone in _BACKBONE:
-            return _BACKBONE[self.cfg.backbone](**self.cfg.backbone_kwargs)
+        if self.model_name in _BACKBONE:
+            return _BACKBONE[self.model_name](**self.model_kwargs)
 
-        if self.cfg.backbone.startswith("vit_"):
-            if self.cfg.backbone.endswith("l2p"):
-                module, fn_name = vit_l2p, self.cfg.backbone
-            elif self.cfg.backbone.endswith("dp"):
-                module, fn_name = vit_dp, self.cfg.backbone
-            elif self.cfg.backbone.endswith("lae"):
-                module, fn_name = vit_lae, self.cfg.backbone
+        if self.model_name.startswith("vit_"):
+            if self.model_name.endswith("l2p"):
+                module, fn_name = vit_l2p, self.model_name
+            elif self.model_name.endswith("dp"):
+                module, fn_name = vit_dp, self.model_name
+            elif self.model_name.endswith("lae"):
+                module, fn_name = vit_lae, self.model_name
             else:
-                raise KeyError(f"Unknown backbone {self.cfg.backbone}")
+                raise KeyError(f"Unknown backbone {self.model_name}")
         else:
-            raise KeyError(f"Unknown backbone {self.cfg.backbone}")
+            raise KeyError(f"Unknown backbone {self.model_name}")
 
         if not hasattr(module, fn_name):
-            raise KeyError(f"Unknown backbone {self.cfg.backbone}")
+            raise KeyError(f"Unknown backbone {self.model_name}")
 
-        return getattr(module, fn_name)(**self.cfg.backbone_kwargs)
+        return getattr(module, fn_name)(**self.model_kwargs)
 
     def create_head(self):
         assert self.backbone is not None, "Create backbone first"

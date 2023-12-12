@@ -14,13 +14,17 @@ from absl import logging
 from timm.utils.model_ema import ModelEmaV2
 from torch.utils.data import DataLoader
 from torchmetrics import Accuracy
+from info_nce import InfoNCE
 
 from libml.core import App, Conf, DataModule, Module, ModuleConf
 from libml.data import build_imagenet_transform
-from libml.model.pet import Adapter, Conv2dAdapter, KVLoRA, Prefix, PromptPool, KVLoRAPool, KVVeRAPool
-from libml.model.utils import freeze, unfreeze
-#from libml.model.backbone.swin import SwinTransformer
-#from libml.model.backbone.convnext import ConvNeXt
+from libml.model.pet import Adapter, Conv2dAdapter, KVLoRA, Prefix, PromptPool, KVLoRAPool, KVVeRAPool, Prompt
+from libml.model.utils import freeze, unfreeze, get_knn_acc, get_cifar100_mapping, BarlowTwins
+
+
+
+# from libml.model.backbone.swin import SwinTransformer
+# from libml.model.backbone.convnext import ConvNeXt
 
 
 @dataclass
@@ -28,6 +32,8 @@ class MyModuleConf(ModuleConf):
     adapt_blocks: List[int] = field(default_factory=lambda: [0, 1, 2, 3, 4])
     pet_cls: str = "LAE-Adapter"  # enum: Adapter, LoRA, Prefix
     pet_kwargs: Dict[str, Any] = field(default_factory=lambda: {})
+    query_pet_cls: str = None
+    query_pet_kwargs: Dict[str, Any] = field(default_factory=lambda: {})
     num_emas: int = 1
     ema_decay: float = 0.9999
     num_freeze_epochs: int = 3
@@ -58,7 +64,7 @@ class MyModule(Module):
     def setup_model(self):
         super().setup_model()
 
-        if self.cfg.pet_cls.startswith('L2D') or self.cfg.pet_cls.startswith('DP'):
+        if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP'):
             if self.cfg.model.freeze:
                 # all parameters are frozen for original vit model
                 for p in self.query_function.parameters():
@@ -74,15 +80,30 @@ class MyModule(Module):
             if getattr(self, "pets_emas", None) is None:
                 freeze(self.model.backbone)
                 self.pets_emas = nn.ModuleList([])
-                self.pets = self.create_pets()
+                self.pets = self.create_pets_vit(self.cfg.pet_cls, self.cfg.pet_kwargs)
                 logging.info(f"==> pets:\n{self.pets}")
             elif len(self.pets_emas) < self.cfg.num_emas:
                 idx = len(self.pets_emas)
                 ema = ModelEmaV2(self.pets, decay=self.cfg.ema_decay)
                 self.pets_emas.append(ema)
             self.attach_pets(self.pets)
+            if getattr(self, 'query_function', None) is not None and \
+                    self.cfg.model.query.endswith('lae') and \
+                    self.cfg.model.query_kwargs.adapt_query:
+                self.query_pets = self.create_pets_vit(self.cfg.query_pet_cls, self.cfg.query_pet_kwargs)
+                self.attach_pets(self.query_pets, to='query')
         self.train_acc = Accuracy().to(self.device)
         self.loss_fn = nn.CrossEntropyLoss()
+        if self.cfg.model.adapt_query:
+            if self.cfg.model.query_train_kwargs.loss == 'info_nce':
+                self.query_loss_fn = InfoNCE(negative_mode='paired')
+                self.query_transforms = build_imagenet_transform(train=True, query=True)
+            elif self.cfg.model.query_train_kwargs.loss == 'barlow_twins':
+                self.query_loss_fn = BarlowTwins()
+                self.query_transforms = build_imagenet_transform(train=True, query=True)
+            else:
+                raise NotImplementedError
+
 
     def create_pets_swin(self):
         assert self.cfg.pet_cls.endswith("Adapter"), "Not implemented PET"
@@ -111,37 +132,42 @@ class MyModule(Module):
             adapters.append(adapter)
         return nn.ModuleList(adapters)
 
-    def create_pets_vit(self):
-        assert not (self.cfg.pet_cls.startswith('L2D') or self.cfg.pet_cls.startswith('DP')), "Not implemented PET"
+    @property
+    def create_pets_vit(self, pet_cls, pet_kwargs):
+        assert not (pet_cls.startswith('L2P') or pet_cls.startswith('DP')), "Not implemented PET"
 
         n = len(self.cfg.adapt_blocks)
         embed_dim = self.model.backbone.embed_dim
 
-        kwargs = dict(**self.cfg.pet_kwargs)
-        if self.cfg.pet_cls.endswith("Adapter"):
+        kwargs = dict(**pet_kwargs)
+        if pet_cls.endswith("Adapter"):
             kwargs["embed_dim"] = embed_dim
+            kwargs.pop('embed_key')
             return nn.ModuleList([Adapter(**kwargs) for _ in range(n)])
 
-        if self.cfg.pet_cls.startswith("Pool"):
+        if pet_cls.startswith("Prompt"):
+            assert n == 1, "Only one prompt is supported"
+            kwargs.pop('embed_key')
+            return nn.ModuleList([Prompt(**kwargs)])
+
+        if pet_cls.startswith("Pool"):
             kwargs["in_features"] = embed_dim
             kwargs["out_features"] = embed_dim
             kwargs.pop('pull_constraint')
             kwargs.pop('pull_constraint_coeff')
-            if isinstance(self.cfg.pet_kwargs.pool_size, int):
-                pool_size = [self.cfg.pet_kwargs.pool_size] * n
-            elif isinstance(self.cfg.pet_kwargs.pool_size, str):
-                #pool_size = [int(x) for x in self.cfg.pet_kwargs.pool_size.split(',')]
-                settings= {'dualprompt': [1,1,10,10,10], 'small': [1,3,5,7,10], 'medium': [3,3,5,5,10], 'large': [3,5,10,10,10], 'xlarge': [5,10,15,20,25]}
-                pool_size = settings[self.cfg.pet_kwargs.pool_size]
+            kwargs.pop('push_constraint')
+            kwargs.pop('push_constraint_coeff')
+            if isinstance(pet_kwargs.pool_size, int):
+                pool_size = [pet_kwargs.pool_size] * n
             else:
-                pool_size = self.cfg.pet_kwargs.pool_size
+                pool_size = pet_kwargs.pool_size
             assert len(pool_size) == n
             pets = nn.ModuleList()
             for l in range(n):
                 kwargs["pool_size"] = pool_size[l]
-                if self.cfg.pet_cls.endswith("LoRA"):
+                if pet_cls.endswith("LoRA"):
                     pets.append(KVLoRAPool(**kwargs))
-                elif self.cfg.pet_cls.endswith("VeRA"):
+                elif pet_cls.endswith("VeRA"):
                     A = torch.zeros((kwargs['rank'], kwargs['in_features'])).to(self.device)
                     B = torch.zeros((kwargs['out_features'], kwargs['rank'])).to(self.device)
                     nn.init.kaiming_uniform_(A, a=math.sqrt(5))
@@ -153,22 +179,24 @@ class MyModule(Module):
                     raise NotImplementedError
             return pets
 
-        if self.cfg.pet_cls.endswith("LoRA"):
+        if pet_cls.endswith("LoRA"):
             kwargs["in_features"] = embed_dim
             kwargs["out_features"] = embed_dim
+            kwargs.pop('embed_key')
             return nn.ModuleList([KVLoRA(**kwargs) for _ in range(n)])
 
         kwargs["dim"] = embed_dim
+        kwargs.pop('embed_key')
         return nn.ModuleList([Prefix(**kwargs) for i in range(n)])
 
     def create_pets(self):
-        #if isinstance(self.model.backbone, SwinTransformer):
+        # if isinstance(self.model.backbone, SwinTransformer):
         #    return self.create_pets_swin()
 
-        #if isinstance(self.model.backbone, ConvNeXt):
+        # if isinstance(self.model.backbone, ConvNeXt):
         #    return self.create_pets_convnext()
 
-        return self.create_pets_vit()
+        return self.create_pets_vit
 
     def attach_pets_swin(self, pets: nn.ModuleList):
         assert self.cfg.pet_cls.endswith("Adapter"), "Not implemented PET"
@@ -194,30 +222,54 @@ class MyModule(Module):
             idx, stage = blocks[b]
             stage.attach_adapter(**{f"blocks.{idx}": pets[i]})
 
-    def attach_pets_vit(self, pets: nn.ModuleList):
-        assert not (self.cfg.pet_cls.startswith('L2D') or self.cfg.pet_cls.startswith('DP')), "Not implemented PET"
+    def attach_pets_vit(self, pets: nn.ModuleList, to):
+        assert not (self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP')), "Not implemented PET"
 
         if self.cfg.pet_cls.endswith("Adapter"):
             for i, b in enumerate(self.cfg.adapt_blocks):
-                self.model.backbone.blocks[b].attach_adapter(attn=pets[i])
+                if to == 'model':
+                    self.model.backbone.blocks[b].attn.attach_adapter(attn=pets[i])
+                elif to == 'query':
+                    self.query_function.backbone.blocks[b].attach_adapter(attn=pets[i])
+                else:
+                    raise NotImplementedError
             return
 
         if self.cfg.pet_cls.endswith("LoRA") or self.cfg.pet_cls.endswith("VeRA"):
             for i, b in enumerate(self.cfg.adapt_blocks):
-                self.model.backbone.blocks[b].attn.attach_adapter(qkv=pets[i])
+                if to == 'model':
+                    self.model.backbone.blocks[b].attn.attach_adapter(qkv=pets[i])
+                elif to == 'query':
+                    self.query_function.backbone.blocks[b].attach_adapter(qkv=pets[i])
+                else:
+                    raise NotImplementedError
             return
 
-        for i, b in enumerate(self.cfg.adapt_blocks):
-            self.model.backbone.blocks[b].attn.attach_prefix(pets[i])
+        if self.cfg.pet_cls.startswith("Prompt"):
+            for pet in self.pets:
+                if to == 'model':
+                    self.model.backbone.attach_prompt(pet)
+                elif to == 'query':
+                    self.query_function.backbone.attach_prompt(pet)
+                else:
+                    raise NotImplementedError
 
-    def attach_pets(self, pets: nn.ModuleList):
-        #if isinstance(self.model.backbone, SwinTransformer):
+        for i, b in enumerate(self.cfg.adapt_blocks):
+            if to == 'model':
+                self.model.backbone.blocks[b].attn.attach_prefix(pets[i])
+            elif to == 'query':
+                self.query_function.backbone.blocks[b].attach_prefix(pets[i])
+            else:
+                raise NotImplementedError
+
+    def attach_pets(self, pets: nn.ModuleList, to='model'):
+        # if isinstance(self.model.backbone, SwinTransformer):
         #    return self.attach_pets_swin(pets)
 
-        #if isinstance(self.model.backbone, ConvNeXt):
+        # if isinstance(self.model.backbone, ConvNeXt):
         #    return self.attach_pets_convnext(pets)
 
-        return self.attach_pets_vit(pets)
+        return self.attach_pets_vit(pets, to=to)
 
     def filter_state_dict(self, state_dict):
         ps = ("model_wrap.", "model.backbone.")
@@ -232,17 +284,74 @@ class MyModule(Module):
         if self.current_task == 0 or self.cfg.num_freeze_epochs < 1:
             return
 
-        if not (self.cfg.pet_cls.startswith('L2D') or self.cfg.pet_cls.startswith('DP')):
-            if self.current_epoch == 0:
+        if self.current_epoch == 0:
+            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP'):
+                freeze(self.model.backbone.prompt)
+            else:
                 freeze(self.pets)
-                logging.info("===> Freeze pets")
+            logging.info("===> Freeze pets")
 
-            if self.current_epoch == self.cfg.num_freeze_epochs:
+        if self.current_epoch == self.cfg.num_freeze_epochs:
+            if self.cfg.pet_cls.startswith('Pool') and self.cfg.pet_kwargs.embed_key == 'oracle':
+                unfreeze(self.pets[self.current_task])
+            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP'):
+                unfreeze(self.model.backbone.prompt)
+            else:
                 unfreeze(self.pets)
-                logging.info("===> Unfreeze pets")
+            logging.info("===> Unfreeze pets")
+
+    def train_query_step(self, batch, batch_idx):
+        output = self.query_function(batch[0])
+        pos_samples = self.query_transforms(batch[0])
+        pos_output = self.query_function(pos_samples)
+        if self.cfg.model.query.endswith('l2p'):
+            features = output['x']
+            pos = pos_output['x']
+        else:
+            features = output
+            pos = pos_output
+
+        if self.cfg.model.query_train_kwargs.embedding_key == 'cls':
+            features = features[:, 0, :]
+            pos = pos[:, 0, :]
+        elif self.cfg.model.query_train_kwargs.embedding_key == 'mean':
+            features = features.mean(dim=1)
+            pos = pos.mean(dim=1)
+        elif self.cfg.model.query_train_kwargs.embedding_key == 'max':
+            features = features.max(dim=1)[0]
+            pos = pos.max(dim=1)[0]
+        else:
+            raise NotImplementedError
+
+        if self.cfg.model.query_train_kwargs.loss == 'info_nce':
+            neg_idx = {}
+            for c in torch.unique(batch[1]):
+                neg_idx[c.item()] = (batch[1] != c).nonzero().squeeze(dim=-1)
+            query = features
+            neg = torch.cat([features[neg_idx[l.item()]][:5].unsqueeze(0) for l in batch[1]], dim=0)
+
+            loss = self.query_loss_fn(query, pos, neg)
+        else:
+            loss = self.query_loss_fn(features, pos)
+        return loss
+
+    def eval_query_epoch(self, loader):
+        features, labels = [], []
+        for batch in loader:
+            output = self.query_function(batch[0])
+            if self.cfg.model.query.endswith('l2p'):
+                features.append(output['x'].cpu())
+            else:
+                features.append(output.cpu())
+            labels.append(batch[1].cpu())
+        cls_feature = torch.cat(features, dim=0)[:, 0, :]
+        labels = torch.cat(labels, dim=0)
+
+        fine_acc, coarse_acc = get_knn_acc(cls_feature, labels, k=25)
+        return fine_acc, coarse_acc
 
     def train_step(
-        self, batch, batch_idx
+            self, batch, batch_idx
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         if self.cfg.pet_cls == 'GDumb':
             num_old_classes = 0
@@ -258,7 +367,14 @@ class MyModule(Module):
             output = self((batch[0], cls_features))
             logits = output['logits']
         else:
+            if self.cfg.pet_kwargs.embed_key == "cls":
+                cls_features = self.query_function(batch[0])
+                for pet in self.pets:
+                    pet.cls_features = cls_features
             output = None
+            if self.cfg.pet_cls.startswith('Pool'):  # and self.cfg.pet_kwargs.embed_key.endswith('labels'):
+                for pet in self.pets:
+                    pet.current_labels = batch[1]
             if self.cfg.model.head == "KMeansHead":
                 logits = self((batch[0], batch[1]))
             else:
@@ -267,19 +383,38 @@ class MyModule(Module):
         logits = logits[:, num_old_classes:]
         target = batch[1] - num_old_classes
         loss = self.loss_fn(logits, target)
-        if not self.cfg.pet_cls.startswith("LAE") and self.cfg.pet_kwargs.pull_constraint:
+        if not (self.cfg.pet_cls.startswith("LAE") or self.cfg.pet_cls.startswith(
+                "Prompt")) and self.cfg.pet_kwargs.pull_constraint:
             if isinstance(output, dict):
                 loss = loss - self.cfg.pet_kwargs.pull_constraint_coeff * output['reduce_sim']
             else:
-                reduce_sim = 0
+                p_sim, n_sim = 0, 0
                 for pet in self.pets:
-                    reduce_sim += pet.reduce_sim
-                loss = loss - self.cfg.pet_kwargs.pull_constraint_coeff * reduce_sim.to(loss.device)
+                    p_sim += pet.reduce_sim
+                    n_sim += pet.reduce_nkey_sim
+                loss = loss - self.cfg.pet_kwargs.pull_constraint_coeff * p_sim.to(loss.device)
+                if self.cfg.pet_kwargs.push_constraint:
+                    loss = loss + self.cfg.pet_kwargs.push_constraint_coeff * n_sim.to(loss.device)
+        if self.cfg.pet_cls.startswith("L2P") and self.cfg.pet_kwargs.embed_key == 'generate':
+            prompts = output['prompted_embedding'][:, 1:output['total_prompt_len'] + 1, :].mean(dim=1)
+            neg_sim = []
+            pos_sim = []
+            for c in torch.unique(target):
+                pos = prompts[target == c]
+                neg = prompts[target != c]
+                pos = pos / pos.norm(dim=-1, keepdim=True)
+                neg = neg / neg.norm(dim=-1, keepdim=True)
+                neg_sim.append(torch.mm(pos, neg.t()).mean().unsqueeze(0))
+                pos_sim.append(torch.mm(pos, pos.t()).mean().unsqueeze(0))
+            neg_sim = torch.cat(neg_sim, dim=0)
+            pos_sim = torch.cat(pos_sim, dim=0)
+            loss = loss + self.cfg.pet_kwargs.push_constraint_coeff * neg_sim.mean() \
+                   - self.cfg.pet_kwargs.pull_constraint_coeff * pos_sim.mean()
         loss_dict = {"loss": loss, "acc": self.train_acc.compute() * 100}
         return loss, loss_dict
 
     def post_train_step(self):
-        if not (self.cfg.pet_cls.startswith('L2D') or self.cfg.pet_cls.startswith('DP')):
+        if not (self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP')):
             for idx, ema in enumerate(reversed(self.pets_emas)):
                 if idx == 0:  # the last one
                     ema.update(self.pets)
@@ -295,11 +430,21 @@ class MyModule(Module):
             task_ranges.append(list(range(s, e)))
 
         pred_on, pred_off, pred_ens, gts = [], [], [], []
+        prompts, labels = [], []
         for _, batch in enumerate(loader):
+            # if self.cfg.debug and _ > 1:
+            #    break
             input, target = batch[:2]
             if self.cfg.pet_cls.startswith('Pool'):
                 for pet in self.pets:
                     pet.current_task = batch[2]
+                if self.cfg.pet_cls.startswith('Pool'):  # and self.cfg.pet_kwargs.embed_key == 'coarse':
+                    for pet in self.pets:
+                        pet.current_labels = batch[1]
+                    if self.pets_emas is not None:
+                        for pet_ema in self.pets_emas:
+                            for pet in pet_ema.module:
+                                pet.current_labels = batch[1]
             if self.cfg.pet_cls.startswith("L2P") or self.cfg.pet_cls.startswith("DP"):
                 if self.query_function is not None:
                     output = self.query_function(batch[0])
@@ -307,10 +452,16 @@ class MyModule(Module):
                 else:
                     cls_features = None
                 output = self((input, cls_features))
+                prompts.append(output['prompted_embedding'][:, 1:output['total_prompt_len'] + 1, :].to('cpu'))
+                labels.append(batch[1].to('cpu'))
                 output = output['logits']
                 pred_on.append(output.argmax(dim=1))
                 pred_off.append(output.argmax(dim=1))
             else:
+                if self.cfg.pet_kwargs.embed_key == "cls":
+                    cls_features = self.query_function(batch[0])
+                    for pet in self.pets:
+                        pet.cls_features = cls_features
                 output, bs = self(input), input.shape[0]
                 pred_on.append(output.argmax(dim=1))
                 output_emas = [output.softmax(dim=1)]
@@ -338,30 +489,46 @@ class MyModule(Module):
 
             pred_ens.append(output.argmax(dim=1))
             gts.append(target)
-        return pred_on, pred_off, pred_ens, gts
+        labels = torch.cat(labels) if len(labels) else None
+        prompts = torch.cat(prompts) if len(prompts) else None
+        return pred_on, pred_off, pred_ens, gts, prompts, labels
 
     def post_eval_epoch(self, result):
         super().post_eval_epoch()
+        if self.cfg.pet_cls.startswith('Pool'):
+            for pet in self.pets:
+                pet.log_key_stats = False
+                pet.mode = 'train'
         if self.current_task == 0 or not self.cfg.debug:
             return
 
-        pred_on, pred_off, pred_ens, gts = result
+        pred_on, pred_off, pred_ens, gts, prompts, labels = result
         pred_on = torch.cat(pred_on)
         pred_off = torch.cat(pred_off) if len(pred_off) else pred_on[:0]
         pred_ens = torch.cat(pred_ens)
         gts = torch.cat(gts)
-        #torch.save(pred_on, f=f"{self.trainer.ckpt_dir}/pred_on.pt")
-        #torch.save(pred_off, f=f"{self.trainer.ckpt_dir}/pred_off.pt")
-        #torch.save(pred_ens, f=f"{self.trainer.ckpt_dir}/pred_ens.pt")
-        #torch.save(gts, f=f"{self.trainer.ckpt_dir}/gts.pt")
+        # torch.save(pred_on, f=f"{self.trainer.ckpt_dir}/pred_on.pt")
+        # torch.save(pred_off, f=f"{self.trainer.ckpt_dir}/pred_off.pt")
+        # torch.save(pred_ens, f=f"{self.trainer.ckpt_dir}/pred_ens.pt")
+        # torch.save(gts, f=f"{self.trainer.ckpt_dir}/gts.pt")
 
-    def configure_optimizer(self, *_):
+    def configure_optimizer(self, *_, query=False):
+        if query:
+            if self.cfg.model.query.endswith('l2p'):
+                return super().configure_optimizer(self.query_function)
+            else:
+                return super().configure_optimizer(self.query_pets)
         if self.cfg.pet_cls in ["L2P", "DP"]:
             return super().configure_optimizer(self.model.head, self.model.backbone)
         elif self.cfg.model.head == "KMeansHead" and self.cfg.pet_cls == "GDumb":
             return super().configure_optimizer(self.model.backbone)
+        elif self.cfg.pet_cls == 'None':
+            return super().configure_optimizer(self.model.head)
         else:
             return super().configure_optimizer(self.model.head, self.pets)
+
+
+
 
 
 @hydra.main(version_base=None, config_path='config/experiments/')

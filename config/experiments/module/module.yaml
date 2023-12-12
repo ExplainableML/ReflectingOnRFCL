@@ -3,6 +3,9 @@ current_epoch: 0
 num_epochs: 5
 model:
     head: DynamicSimpleHead
+    backbone_kwargs: {}
+    head_kwargs: {}
+    query_kwargs: {}
 optimizer:
     algo: Adam
     lr: 0.0028125
@@ -13,6 +16,10 @@ scheduler:
     cycle: 0
     scale_min: 0.0
     schedule_unit: none
+pet_cls: none
+pet_kwargs:
+    embed_key: none
+query_pet_cls: none
 clip_grad_norm: 0.0
 clip_grad_value: 0.0
 accumulate_grad: 1

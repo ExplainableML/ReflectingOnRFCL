@@ -1,0 +1,48 @@
+ex01_00 - Initial test of a PoolLoRA model on CIFAR-100
+ex01_01 - Ablation of the embed key in PoolLoRA
+ex01_02 - Ablation of the kop-k parameter in PoolLoRA
+ex01_03 - Ablation of the pool size in PoolLoRA
+ex01_04 - Testing a random key for PoolLoRA
+ex01_05 - LoRA only baseline
+ex01_06 - GDumb baseline
+ex01_07 - LoRAPool with oracle keys
+ex01_08 - GDumb with a two-layer classification head
+ex01_09 - LoRA Pool with batchwise adaptation
+ex01_10 - GDumb with a kmeans classification head
+ex01_11 - VeraPool Experiment
+ex01_12 - Vera Only Baseline
+ex01_13 - KMeans with perfect memory
+ex01_14 - Train Dynamic Head without adaptations (vanilla baseline)
+ex01_15 - LoRA Pool with coarse classes oracle queries
+ex01_16 - Efficient LoRA Pool implementation
+ex01_17 - Seed test for LoRA only baseline
+ex01_18 - LoRA Pool with coarse classes oracle queries and ema
+ex01_19 - LoRA Pool with average batch weight changes
+ex01_20 - LAE adapter baseline
+ex01_21 - L2P baseline
+ex01_22 - DP baseline
+ex01_23 - LoRA Pool with key stats logging
+ex01_24 - LoRA Pool with class oracle query
+ex01_25 - L2P with added query prompt
+ex01_26 - LoRA Pool with class oracle query (train only)
+ex01_27 - LoRA Pool with push constraint
+ex01_28 - LoRA Pool with frozen query function
+ex01_29 - L2P with fixed prompts
+
+# ex02: Prompt Generation Experiments
+ex02_01 - Initial test of a Prompted Vision Transformer
+ex02_02 - Prompted Vision Transformer with L2P Structure
+ex02_03 - Initial Prompt Generation Experiment
+ex02_04 - Prompt Generation input Layer test
+ex02_05 - Prompt Generator Parameter Search
+ex02_06 - Prompt Generation Experiment with frozen epochs
+ex02_07 - Random prompt generation sanity check
+ex02_08 - Prompt Generation freeze epochs test
+ex02_09 - Prompt Generation seed test
+ex02_10 - Prompt Diversity Test
+ex02_11 - Prompt Generation with diversity objective
+
+# ex03: Query Adaptation Experiments
+ex03_01 - Initial test of Two Step Approach
+ex03_02 - Query adaptation with barlow twins
+ex03_03 - L2P with fine tuned query

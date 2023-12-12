@@ -54,9 +54,89 @@ class Prompt(nn.Module):
         return tpl.format(self.length, self.dim, self.position, self.reducible)
 
 
+class PromptGenerator(nn.Module):
+    def __init__(
+        self,
+        length: int = 5,
+        dim: int = 512,
+        position: int = 1,
+        reducible: bool = False,
+        scale: Optional[float] = 1.0,
+        gen_mode: str = "avg",
+    ):
+        super().__init__()
+
+        self.length = length
+        self.dim = dim
+        self.position = position
+        self.reducible = reducible
+
+        self.tokens = torch.zeros(length, dim)
+
+        self.scaler = Scaler(scale)
+
+    def forward(self, x: torch.Tensor):
+        assert x.shape[-1] == self.dim
+
+        tokens = self.scaler(self.tokens).expand(x.shape[0], -1, -1)
+        if self.position > 0:
+            x1, x2 = x[:, : self.position], x[:, self.position:]
+            return torch.cat([x1, tokens, x2], dim=1)
+        return torch.cat([tokens, x], dim=1)
+
+    def reduce(self, x: torch.Tensor):
+        if not self.reducible:
+            return x
+
+        if self.position > 0:
+            x1, x2 = x[:, : self.position], x[:, self.position + self.length:]
+            return torch.cat([x1, x2], dim=1)
+        return x[:, self.length:]
+
+    def extra_repr(self):
+        tpl = "length={}, dim={}, position={}, reducible={}"
+        return tpl.format(self.length, self.dim, self.position, self.reducible)
+
+
+class PromptL2P(nn.Module):
+    def __init__(self, length=5, embed_dim=768, prompt_init='uniform'):
+        super().__init__()
+
+        self.length = length
+        self.embed_dim = embed_dim
+        self.prompt_init = prompt_init
+
+        prompt_shape = (length, embed_dim)
+        if prompt_init == 'zero':
+            self.prompt = nn.Parameter(torch.zeros(prompt_shape))
+        elif prompt_init == 'uniform':
+            self.prompt = nn.Parameter(torch.randn(prompt_shape))
+            nn.init.uniform_(self.prompt, -1, 1)
+
+    def l2_normalize(self, x, dim=None, epsilon=1e-12):
+        """Normalizes a given vector or matrix."""
+        square_sum = torch.sum(x ** 2, dim=dim, keepdim=True)
+        x_inv_norm = torch.rsqrt(torch.maximum(square_sum, torch.tensor(epsilon, device=x.device)))
+        return x * x_inv_norm
+
+    def forward(self, x_embed, prompt_mask=None, cls_features=None):
+        out = dict()
+
+        batched_prompt = self.prompt.unsqueeze(0).expand(x_embed.shape[0], -1, -1)
+
+        # The input with the prompt concatenated to the front. [B, prompt+token, C]
+        out['total_prompt_len'] = batched_prompt.shape[1]
+        out['prompted_embedding'] = torch.cat([batched_prompt, x_embed], dim=1)
+
+        return out
+
+    def reduce(self, x: torch.Tensor):
+        return x
+
+
 class PromptPool(nn.Module):
     def __init__(self, length=5, embed_dim=768, embedding_key='mean', prompt_init='uniform', prompt_pool=False,
-                 prompt_key=False, pool_size=None, top_k=None, batchwise_prompt=False, prompt_key_init='uniform', ):
+                 prompt_key=False, pool_size=None, top_k=None, batchwise_prompt=False, prompt_key_init='uniform', add_query=False):
         super().__init__()
 
         self.length = length
@@ -68,6 +148,7 @@ class PromptPool(nn.Module):
         self.pool_size = pool_size
         self.top_k = top_k
         self.batchwise_prompt = batchwise_prompt
+        self.add_query = add_query
 
         if self.prompt_pool:
             prompt_pool_shape = (pool_size, length, embed_dim)
@@ -106,6 +187,8 @@ class PromptPool(nn.Module):
                 x_embed_mean = torch.max(x_embed, dim=1)[0]
             elif self.embedding_key == 'mean_max':
                 x_embed_mean = torch.max(x_embed, dim=1)[0] + 2 * torch.mean(x_embed, dim=1)
+            elif self.embedding_key in ['fixed', 'random']:
+                x_embed_mean = torch.zeros_like(cls_features)
             elif self.embedding_key == 'cls':
                 if cls_features is None:
                     x_embed_mean = torch.max(x_embed, dim=1)[0]  # B, C
@@ -139,6 +222,13 @@ class PromptPool(nn.Module):
             else:
                 idx = prompt_mask  # B, top_k
 
+            if self.embedding_key == 'fixed':
+                assert self.pool_size == self.top_k
+                idx = torch.zeros_like(idx)
+                idx += torch.arange(self.top_k, device=idx.device)
+            elif self.embedding_key == 'random':
+                idx = torch.randint(self.pool_size, (x_embed.shape[0], self.top_k), device=idx.device)
+
             batched_prompt_raw = self.prompt[idx]  # B, top_k, length, C
             batch_size, top_k, length, c = batched_prompt_raw.shape
             batched_prompt = batched_prompt_raw.reshape(batch_size, top_k * length, c)  # B, top_k * length, C
@@ -168,7 +258,10 @@ class PromptPool(nn.Module):
 
         # The input with the prompt concatenated to the front. [B, prompt+token, C]
         out['total_prompt_len'] = batched_prompt.shape[1]
-        out['prompted_embedding'] = torch.cat([batched_prompt, x_embed], dim=1)
+        if self.add_query:
+            out['prompted_embedding'] = torch.cat([x_embed_mean.unsqueeze(dim=1), batched_prompt, x_embed], dim=1)
+        else:
+            out['prompted_embedding'] = torch.cat([batched_prompt, x_embed], dim=1)
 
         return out
 

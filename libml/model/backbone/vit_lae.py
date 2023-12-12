@@ -331,7 +331,7 @@ class Attention(nn.Module, PromptMixin, PrefixMixin, AdapterMixin):
         self.proj_drop = nn.Dropout(proj_drop)
 
     def forward(self, x):
-        x = self.add_prompt(x)
+        #x = self.add_prompt(x)
 
         B, N, C = x.shape
         qkv = self.adapt_module("qkv", x)
@@ -358,7 +358,7 @@ class Attention(nn.Module, PromptMixin, PrefixMixin, AdapterMixin):
         x = self.adapt_module("proj", x)  # x = self.proj(x)
         x = self.proj_drop(x)
 
-        x = self.reduce_prompt(x)
+        #x = self.reduce_prompt(x)
 
         return x
 
@@ -408,7 +408,7 @@ class Block(nn.Module, AdapterMixin):
         return x
 
 
-class VisionTransformer(nn.Module):
+class VisionTransformer(nn.Module, PromptMixin):
     """Vision Transformer
 
     A PyTorch impl of : `An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale`
@@ -436,6 +436,7 @@ class VisionTransformer(nn.Module):
         norm_layer=None,
         act_layer=None,
         weight_init="",
+        prompt_length=0,
     ):
         """
         Args:
@@ -459,7 +460,8 @@ class VisionTransformer(nn.Module):
 
         # num_features for consistency with other models
         self.num_features = self.embed_dim = embed_dim
-        self.num_tokens = 2 if distilled else 1
+        self.num_prefix_tokens = 2 if distilled else 1
+        self.num_tokens = self.num_prefix_tokens + prompt_length
         norm_layer = norm_layer or partial(nn.LayerNorm, eps=1e-6)
         act_layer = act_layer or nn.GELU
 
@@ -528,6 +530,8 @@ class VisionTransformer(nn.Module):
 
     def forward_features(self, x):
         x = self.patch_embed(x)
+
+        x = self.add_prompt(x)
         # stole cls_tokens impl from Phil Wang, thanks
         cls_token = self.cls_token.expand(x.shape[0], -1, -1)
         if self.dist_token is None:
@@ -539,6 +543,10 @@ class VisionTransformer(nn.Module):
 
         x = self.blocks(x)
         x = self.norm(x)
+
+        #if self.num_tokens - self.num_prefix_tokens > 0:
+            #x = x[:, self.num_prefix_tokens:self.num_tokens]
+            #x = x.mean(dim=1)
 
         return x
 
@@ -654,7 +662,7 @@ def _load_weights(
         pos_embed_w = resize_pos_embed(  # resize pos embedding when different size from pretrained weights
             pos_embed_w,
             model.pos_embed,
-            getattr(model, "num_tokens", 1),
+            getattr(model, "num_prefix_tokens", 1),
             model.patch_embed.grid_size,
         )
     model.pos_embed.copy_(pos_embed_w)
@@ -705,10 +713,14 @@ def resize_pos_embed(posemb, posemb_new, num_tokens=1, gs_new=()):
     ntok_new = posemb_new.shape[1]
     if num_tokens:
         posemb_tok, posemb_grid = posemb[:, :num_tokens], posemb[0, num_tokens:]
-        ntok_new -= num_tokens
+        #ntok_new -= num_tokens
     else:
         posemb_tok, posemb_grid = posemb[:, :0], posemb[0]
     gs_old = int(math.sqrt(len(posemb_grid)))
+    if ntok_new > gs_old ** 2:
+        ntok_new -= gs_old ** 2
+        # expand cls's pos embedding for prompt tokens
+        posemb_tok = posemb_tok.expand(-1, ntok_new, -1)
     if not len(gs_new):  # backwards compatibility
         gs_new = [int(math.sqrt(ntok_new))] * 2
     assert len(gs_new) >= 2

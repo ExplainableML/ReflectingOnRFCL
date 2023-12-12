@@ -118,6 +118,6 @@ class Trainer(TrainerABC):
             if mode == "eval":
                 break
         if self.module.cfg.pet_cls == "GDumb":
-            #self.setup_task()
+            print('memtrain')
             self.run_task('memtrain')
-
+        print('done')

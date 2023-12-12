@@ -1,0 +1,34 @@
+# @package _global_
+
+defaults:
+  - vit_l2p
+  - _self_
+
+wandb:
+  notes: "Prompt Generation Experiment with frozen epochs"
+
+experiment: "ex02_06"
+
+module:
+  debug: False
+  model:
+    backbone_kwargs:
+      prompt_pool: False
+      pool_size: 0
+      prompt_length: 25
+      prompt_init: generate
+      top_k: 0
+      head_type: token
+      pg_kwargs:
+        num_layers: 1
+        num_heads: 3
+        mlp_ratio: 3
+        use_features: all
+      pg_input_layer: 1
+  pet_kwargs:
+    pull_constraint: False
+    embed_key: generate
+  num_freeze_epochs: 3
+
+accelerator: gpu
+
