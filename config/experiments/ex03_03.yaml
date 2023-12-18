@@ -20,3 +20,8 @@ data:
   num_increment_classes: 10
 
 accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      seed_everything: 2,3,4,5,6

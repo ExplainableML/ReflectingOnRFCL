@@ -5,6 +5,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.spatial.distance import mahalanobis
 
 from ..misc.scaler import Scaler
 
@@ -149,6 +150,7 @@ class PromptPool(nn.Module):
         self.top_k = top_k
         self.batchwise_prompt = batchwise_prompt
         self.add_query = add_query
+        self.current_labels = None
 
         if self.prompt_pool:
             prompt_pool_shape = (pool_size, length, embed_dim)
@@ -187,7 +189,7 @@ class PromptPool(nn.Module):
                 x_embed_mean = torch.max(x_embed, dim=1)[0]
             elif self.embedding_key == 'mean_max':
                 x_embed_mean = torch.max(x_embed, dim=1)[0] + 2 * torch.mean(x_embed, dim=1)
-            elif self.embedding_key in ['fixed', 'random']:
+            elif self.embedding_key in ['fixed', 'random', 'oracle']:
                 x_embed_mean = torch.zeros_like(cls_features)
             elif self.embedding_key == 'cls':
                 if cls_features is None:
@@ -228,6 +230,9 @@ class PromptPool(nn.Module):
                 idx += torch.arange(self.top_k, device=idx.device)
             elif self.embedding_key == 'random':
                 idx = torch.randint(self.pool_size, (x_embed.shape[0], self.top_k), device=idx.device)
+            elif self.embedding_key == 'oracle':
+                idx = torch.zeros_like(idx)
+                idx += torch.tensor([get_cifar100_groups(2)[l.item()] for l in self.current_labels], device=idx.device).unsqueeze(1)
 
             batched_prompt_raw = self.prompt[idx]  # B, top_k, length, C
             batch_size, top_k, length, c = batched_prompt_raw.shape
@@ -445,3 +450,223 @@ class EPrompt(nn.Module):
         out['batched_prompt'] = batched_prompt
 
         return out
+
+
+class PromptPoolLLS(nn.Module):
+    def __init__(self, embed_dim=768, num_patches=196, proj_dim=64, prompt_init='zero', num_increment_classes=10,
+                 projection='linear', temperature=1e3, use_stats=True, freeze_old=True):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_patches = num_patches
+        self.proj_dim = proj_dim
+        self.prompt_init = prompt_init
+        self.temperature = temperature
+        self.use_stats = use_stats
+        self.freeze_old = freeze_old
+        self.current_labels = None
+        self.num_increment_classes = num_increment_classes
+        self.last_class = 0
+
+        self.class_patch_embeddings = None
+        self.class_counts = None
+        self.stats_mean = None
+        self.stats_cov = None
+        self.stats_inv_cov = None
+        self.prompt_pool = None
+        if projection == 'linear':
+            self.projectors = nn.Linear(embed_dim, proj_dim, bias=False)
+            for param in self.projectors.parameters():
+                param.requires_grad = False
+        elif projection is None:
+            assert proj_dim == embed_dim
+            self.projectors = nn.Identity()
+        else:
+            raise NotImplementedError
+
+    def l2_normalize(self, x, dim=None, epsilon=1e-12):
+        """Normalizes a given vector or matrix."""
+        square_sum = torch.sum(x ** 2, dim=dim, keepdim=True)
+        x_inv_norm = torch.rsqrt(torch.maximum(square_sum, torch.tensor(epsilon, device=x.device)))
+        return x * x_inv_norm
+
+    def init_stats(self):
+        if self.stats_mean is None and self.stats_cov is None and self.class_counts is None and self.class_patch_embeddings is None:
+            self.stats_mean = torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim)
+            self.stats_cov = torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, self.proj_dim)
+            self.stats_inv_cov = torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, self.proj_dim)
+            self.class_counts = torch.zeros(self.num_increment_classes, self.num_patches)
+            self.class_patch_embeddings = {c: None for c in range(self.num_increment_classes)}
+        else:
+            self.stats_mean = torch.cat([self.stats_mean, torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, device=self.stats_mean.device)])
+            self.stats_cov = torch.cat([self.stats_cov, torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, self.proj_dim, device=self.stats_cov.device)])
+            self.stats_inv_cov = torch.cat([self.stats_inv_cov,
+                                        torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim,
+                                                    self.proj_dim, device=self.stats_cov.device)])
+            self.class_counts = torch.cat([self.class_counts, torch.zeros(self.num_increment_classes, self.num_patches, device=self.class_counts.device)])
+            for c in range(self.num_increment_classes):
+                self.class_patch_embeddings = {c: None for c in range(self.last_class, self.num_increment_classes + self.last_class)}
+
+    def init_prompt_pool(self):
+        if self.prompt_init == 'zero':
+            new_prompt_pool = nn.Parameter(torch.zeros(self.num_increment_classes, self.embed_dim))
+        else:
+            raise NotImplementedError
+        if self.prompt_pool is None:
+            self.prompt_pool = nn.ParameterList([new_prompt_pool])
+        else:
+            if self.freeze_old:
+                # freeze the old prompt pool
+                self.prompt_pool[-1].requires_grad = False
+            self.prompt_pool.append(new_prompt_pool)
+
+    def setup_task(self):
+        self.init_stats()
+        self.init_prompt_pool()
+
+    def update_stats_online(self, x_embed, targets):
+        x_embed = self.projectors(x_embed)
+        B, L, C = x_embed.shape
+
+        classes = torch.unique(targets)
+        for c in classes:
+            for p in range(self.num_patches):
+                patch_embeddings = x_embed[targets == c, p]  # N, C
+                N = patch_embeddings.shape[0]
+
+                new_mean = torch.mean(patch_embeddings, dim=0)  # C
+                self.stats_mean[c][p] += torch.sum(patch_embeddings, dim=0)
+
+                delta = patch_embeddings - new_mean  # N, C
+                new_cov = torch.sum(torch.bmm(delta.unsqueeze(2), delta.unsqueeze(1)), dim=0) # C, C
+                self.stats_cov[c][p] += new_cov
+
+                self.class_counts[c][p] += N
+
+        self.stats_mean = self.stats_mean.to(x_embed.device)
+        self.stats_cov = self.stats_cov.to(x_embed.device)
+
+    def update_stats(self, x_embed, targets):
+        if not self.use_stats:
+            return
+        x_embed = self.projectors(x_embed)
+
+        classes = torch.unique(targets)
+        for c in classes:
+            patch_embeddings = x_embed[targets == c].cpu()
+            if self.class_patch_embeddings[c.item()] is None:
+                self.class_patch_embeddings[c.item()] = patch_embeddings
+            else:
+                self.class_patch_embeddings[c.item()] = torch.cat([self.class_patch_embeddings[c.item()], patch_embeddings], dim=0)
+
+    def finalize_stats(self, epsilon=1e-5):
+        if not self.use_stats:
+            return
+        for c in range(self.last_class, self.last_class + self.num_increment_classes):
+            x_embed = self.class_patch_embeddings[c].to(self.prompt_pool[0].device)
+            mean = torch.mean(x_embed, dim=0)
+            N, L, C = x_embed.shape
+            x = x_embed.view(N * L, C)
+            means_expand = mean.unsqueeze(0).repeat(N, 1, 1)
+            x = x - means_expand.view(N * L, C)
+            cov = torch.bmm(x.unsqueeze(2), x.unsqueeze(1))
+            cov += torch.eye(C).to(cov.device) * epsilon
+            cholesky_factor = torch.linalg.cholesky(cov)
+            inv_cov = torch.cholesky_inverse(cholesky_factor, upper=False)
+            self.stats_mean[c] = mean
+            self.stats_cov[c] = cov.view(N, L, C, C).mean(dim=0)
+            self.stats_inv_cov[c] = inv_cov.view(N, L, C, C).mean(dim=0)
+        self.last_class += self.num_increment_classes
+
+    def forward(self, x_embed, patch_features):
+        out = dict()
+        patch_features = self.projectors(patch_features)  # B, L, C
+        B, L, C = x_embed.shape
+        n_classes = self.stats_mean.shape[0]
+        dist = torch.zeros(B, L, n_classes, device=x_embed.device)
+        if self.use_stats:
+            for c in range(n_classes):
+                dist[:, :, c] = batch_mahalanobis(patch_features, self.stats_mean[c].to(x_embed.device), self.stats_inv_cov[c].to(x_embed.device))
+            dist = dist / self.temperature
+            sim = torch.exp(-dist)
+        else:
+            sim = torch.ones_like(dist)
+        sim = sim / torch.sum(sim, dim=2).unsqueeze(2)
+
+        out['sim'] = sim
+
+        # Reshape parameters to (1, 1, num_classes, C)
+        prompts = torch.cat([param for param in self.prompt_pool], dim=0).unsqueeze(0).unsqueeze(0)
+        # Element-wise multiplication of distances with parameters
+        weighted_prompts = sim.unsqueeze(-1) * prompts
+        # Sum along the num_classes dimension to get the weighted combination
+        prompt = torch.sum(weighted_prompts, dim=-2)
+        out['prompt'] = prompt
+
+        prompted_x_embed = x_embed + prompt
+        if torch.isnan(prompted_x_embed).any():
+            raise ValueError('NaN detected in prompted_x_embed')
+        out['prompted_embedding'] = prompted_x_embed
+
+        return out
+
+    def reduce(self, x: torch.Tensor):
+        return x
+
+
+def batch_mahalanobis(x_embed, stats_mean, stats_inv_cov, epsilon=1e-5):
+    B, L, C = x_embed.shape
+
+    # Expand stats_mean and stats_cov to match the batch and patch dimensions
+    stats_mean_expanded = stats_mean.unsqueeze(0).expand(B, -1, -1).contiguous().view(B * L, C)
+    stats_inv_cov_expanded = stats_inv_cov.unsqueeze(0).expand(B, -1, -1, -1).contiguous().view(B * L, C, C)
+
+    # Reshape x_embed to (B * L, C)
+    x_embed_reshaped = x_embed.view(B * L, C)
+
+    # Compute Mahalanobis distances
+    delta = x_embed_reshaped - stats_mean_expanded
+    m = torch.bmm(delta.unsqueeze(1), torch.bmm(stats_inv_cov_expanded, delta.unsqueeze(2))).squeeze(2).squeeze(1)
+
+    # Reshape and normalize distances
+    dist = torch.sqrt(m.view(B, L))
+
+    # check for NaNs
+    if torch.isnan(dist).any():
+        raise ValueError('NaN detected in batch_mahalanobis')
+
+    return dist
+
+
+def compute_patch_mean_and_covariance(input_tensor):
+    B, L, C = input_tensor.shape
+
+    # Reshape the input tensor to (B * L, C)
+    input_reshaped = input_tensor.view(B * L, C)
+
+    # Compute the mean along the batch * patch dimension
+    mean = torch.mean(input_reshaped, dim=0)
+
+    # Center the data by subtracting the mean
+    centered_data = input_reshaped - mean
+
+    # Reshape centered data to (B, L, C)
+    centered_data = centered_data.view(B, L, C)
+
+    # Compute the covariance matrix for each patch
+    cov_matrix = torch.zeros(L, C, C).to(input_tensor.device)
+    for l in range(L):
+        cov_matrix[l, :, :] = torch.mm(centered_data[:, l, :].t(), centered_data[:, l, :]) / (B - 1)
+
+    return mean, cov_matrix
+
+
+def get_cifar100_groups(group_size=2):
+    assert group_size == 2
+    return {0: 4, 1: 4, 2: 3, 3: 0, 4: 0, 5: 2, 6: 1, 7: 1, 8: 2, 9: 3, 10: 8, 11: 9, 12: 5, 13: 9, 14: 6, 15: 7,
+            16: 8, 17: 5, 18: 6, 19: 7, 20: 10, 21: 12, 22: 13, 23: 14, 24: 14, 25: 10, 26: 11, 27: 12, 28: 13,
+            29: 11, 30: 19, 31: 15, 32: 17, 33: 15, 34: 16, 35: 17, 36: 19, 37: 18, 38: 16, 39: 18, 40: 24, 41: 22,
+            42: 20, 43: 20, 44: 21, 45: 21, 46: 24, 47: 23, 48: 22, 49: 23, 50: 26, 51: 28, 52: 25, 53: 27, 54: 29,
+            55: 26, 56: 28, 57: 27, 58: 29, 59: 25, 60: 32, 61: 33, 62: 34, 63: 31, 64: 30, 65: 31, 66: 30, 67: 33,
+            68: 32, 69: 34, 70: 39, 71: 37, 72: 35, 73: 39, 74: 35, 75: 38, 76: 37, 77: 36, 78: 38, 79: 36, 80: 41,
+            81: 43, 82: 44, 83: 44, 84: 42, 85: 40, 86: 43, 87: 42, 88: 41, 89: 40, 90: 46, 91: 48, 92: 49, 93: 45,
+            94: 49, 95: 45, 96: 46, 97: 47, 98: 47, 99: 48}

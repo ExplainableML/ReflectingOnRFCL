@@ -46,3 +46,9 @@ ex02_11 - Prompt Generation with diversity objective
 ex03_01 - Initial test of Two Step Approach
 ex03_02 - Query adaptation with barlow twins
 ex03_03 - L2P with fine tuned query
+
+# ex04: Continual Adaptation Through Low-Level Statistics
+ex04_01 - Initial test of learning to prompt using low level stats
+ex04_02 - LLS test with one frozen epoch
+ex04_03 - Baseline with prompts added to embeddings
+ex04_05 - LLS without freezing of old prompts

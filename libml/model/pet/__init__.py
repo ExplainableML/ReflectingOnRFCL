@@ -9,3 +9,4 @@ from .prompt import PromptPool
 from .prompt import EPrompt
 from .prompt import PromptL2P
 from .prompt_generator import PromptGenerator
+from .prompt import PromptPoolLLS

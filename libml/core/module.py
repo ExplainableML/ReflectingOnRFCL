@@ -28,7 +28,7 @@ from ..optim import (
     create_optimizer,
     create_scheduler,
 )
-from ..model.utils import freeze, unfreeze
+from ..model.utils import freeze, unfreeze, get_cifar100_mapping, calculate_lls_stats
 from ..utils.tensorboard import TensorboardWriter
 from .abc import DataModuleABC, ModuleABC, TrainerABC
 
@@ -100,7 +100,7 @@ class Module(ModuleABC):
             for task_id in range(self.current_task):
                 self.model.head.append(self.datamodule.num_classes_of(task_id))
             if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_kwargs.embed_key == "cls":
-                if self.cfg.model.adapt_query:
+                if not self.cfg.model.query.endswith('ft'):
                     self.query_function = Model(self.cfg.model, query=True)
                 else:
                     self.query_function = timm.create_model('vit_base_patch16_224_in21k', pretrained=True, num_classes=100)
@@ -112,6 +112,9 @@ class Module(ModuleABC):
                         logging.info(f"==> load fine tuned query function")
                 self.query_function.to(self.device).eval()
                 logging.info(f"==> query overview:\n{self.model}")
+
+        if self.cfg.pet_cls == 'LLS':
+            self.model.backbone.setup_task()
 
         # if self.cfg.pet_cls.startswith('LAE'):
         self.model.head.append(self.datamodule.num_new_classes)
@@ -190,6 +193,18 @@ class Module(ModuleABC):
             else:
                 raise NotImplementedError
 
+        if self.cfg.pet_cls == 'LLS':
+            logging.info(f"==> collect stats")
+            with torch.no_grad():
+                for i, batch in enumerate(loader):
+                    if self.cfg.debug and i > 100:
+                        break
+                    batch = self.to_device(batch[:2])
+                    self.model.backbone.collect_stats(batch[0], batch[1])
+                logging.info(f"==> finalize stats")
+                self.model.backbone.finalize_stats()
+
+        logging.info(f"==> start training")
         self.train()
         num_epochs = self.cfg.num_epochs
         for self.current_epoch in range(self.current_epoch, num_epochs):
@@ -282,7 +297,7 @@ class Module(ModuleABC):
             self.global_step += 1
             self.post_train_step()
 
-            if self.cfg.debug:
+            if self.cfg.debug and batch_idx > 10:
                 break
 
     def pre_eval_epoch(self):
@@ -396,20 +411,35 @@ class Module(ModuleABC):
         if self.cfg.pet_cls == 'L2P':
             prompt_stats = {}
             labels = result[-1]
+            coarse_labels = torch.tensor([get_cifar100_mapping()[l.item()] for l in labels], device=labels.device)
             prompts = result[-2].mean(dim=1)
             num_classes = torch.unique(labels).shape[0]
             # compute prototype prompts for all classes
-            proto_prompts = torch.zeros(num_classes, prompts.shape[-1])
+            fine_proto_prompts = torch.zeros(num_classes, prompts.shape[-1])
             for c in range(num_classes):
-                proto_prompts[c] = prompts[labels == c].mean(dim=0)
-            global_proto_prompt = proto_prompts.mean(dim=0)
+                fine_proto_prompts[c] = prompts[labels == c].mean(dim=0)
+            coarse_proto_prompts = torch.zeros(20, prompts.shape[-1])
+            for c in range(20):
+                coarse_proto_prompts[c] = prompts[coarse_labels == c].mean(dim=0)
+            global_proto_prompt = fine_proto_prompts.mean(dim=0)
             # expand the global prompt to the same size as the prototype prompts
             global_proto_prompt = global_proto_prompt.expand_as(prompts)
             # compute similarity of prompts to prototypes
-            prompt_stats['Prompt Similarity'] = torch.cosine_similarity(prompts, proto_prompts[labels], dim=1).mean()
+            prompt_stats['Fine Prompt Similarity'] = torch.cosine_similarity(prompts, fine_proto_prompts[labels], dim=1).mean()
+            prompt_stats['Coarse Prompt Similarity'] = torch.cosine_similarity(prompts, coarse_proto_prompts[coarse_labels], dim=1).mean()
             prompt_stats['Global Prompt Similarity'] = torch.cosine_similarity(prompts, global_proto_prompt, dim=1).mean()
+            proto_prompts_table = wandb.Table(data=[[fine_proto_prompts.cpu().tolist(), list(range(num_classes)), [get_cifar100_mapping()[c] for c in range(num_classes)]]], columns=[f"fine_proto_prompts", 'fine_labels', 'coarse_labels'])
+            prompt_stats['Prototype Prompts'] = proto_prompts_table
         else:
             prompt_stats = {}
+
+        if self.cfg.pet_cls == 'LLS':
+            labels = result[-1] # (B)
+            dist = result[-2] # (B, L, num_classes)
+
+            lls_stats = calculate_lls_stats(dist, labels)
+        else:
+            lls_stats = {}
 
         if self.cfg.pet_cls == "GDumb" and hasattr(self.datamodule.memory, 'labels'):
             stored_labels = {'mem_labels': self.datamodule.memory.labels}
@@ -424,11 +454,12 @@ class Module(ModuleABC):
             **stored_labels,
             **key_stats,
             **prompt_stats,
+            **lls_stats,
         }
         if not self.cfg.debug:
             wandb.log(wb_log)
         else:
-            print(wb_log)
+            logging.info(wb_log)
 
     def configure_optimizer(
             self, *modules: List[nn.Module]

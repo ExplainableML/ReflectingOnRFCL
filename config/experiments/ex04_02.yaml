@@ -1,0 +1,17 @@
+# @package _global_
+
+defaults:
+  - vit_lls
+  - _self_
+
+wandb:
+  notes: "LLS test with one frozen epoch"
+
+experiment: "ex04_02"
+
+module:
+  debug: False
+  num_freeze_epochs: 1
+
+accelerator: gpu
+

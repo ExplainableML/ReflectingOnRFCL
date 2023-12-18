@@ -1,0 +1,17 @@
+# @package _global_
+
+defaults:
+  - vit_lls
+  - _self_
+
+wandb:
+  notes: "Initial test of learning to prompt using low level stats"
+
+experiment: "ex04_01"
+
+module:
+  debug: False
+  num_freeze_epochs: 0
+
+accelerator: gpu
+

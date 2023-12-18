@@ -7,7 +7,7 @@ from typing import Any, Dict, List
 import torch.nn as nn
 
 from .avg_token import AvgToken
-from .backbone import vit_lae, vit_l2p, vit_dp
+from .backbone import vit_lae, vit_l2p, vit_dp, vit_lls
 from .head.dynamic_simple import DynamicSimpleHead
 from .head.kmeans import KMeansHead
 from .utils import freeze, unfreeze
@@ -17,6 +17,7 @@ _BACKBONE = {
     "ViT-B_16_lae": vit_lae.vit_b16_in21k,
     "ViT-B_16_l2p": vit_l2p.vit_base_patch16_224_in21k,
     "ViT-B_16_dp": vit_dp.vit_base_patch16_224_in21k,
+    "ViT-B_16_lls": vit_lls.vit_base_patch16_224_in21k,
 }
 
 
@@ -52,7 +53,7 @@ class Model(nn.Module):
         out = self.backbone(*args, **kwargs)
         if self.cfg.head == "KMeansHead":
             out = self.head(out, *args)
-        elif self.model_name.endswith("l2p") or self.model_name.endswith("dp"):
+        elif self.model_name.endswith("l2p") or self.model_name.endswith("dp") or self.model_name.endswith("lls"):
             out['logits'] = self.head(out['x'])
         else:
             out = self.head(out)

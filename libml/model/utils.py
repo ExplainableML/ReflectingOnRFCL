@@ -92,3 +92,28 @@ def off_diagonal(x):
     n, m = x.shape
     assert n == m
     return x.flatten()[:-1].view(n - 1, n + 1)[:, 1:].flatten()
+
+
+def calculate_lls_stats(distances, targets, k_values=[1, 5, 10]):
+    B, L, num_classes = distances.shape
+
+    # Reshape distances to (B * L, num_classes) and targets to (B * L, 1)
+    distances_flat = distances.view(B * L, num_classes)
+    targets_flat = targets.repeat_interleave(L).view(B * L, 1)
+
+    topk_accuracies = {}
+
+    for k in k_values:
+        # Get the top-k predictions and indices
+        _, topk_indices = distances_flat.topk(k, dim=1, largest=True)
+
+        # Check if the true targets are within the top-k predictions
+        correct_predictions = topk_indices.eq(targets_flat)
+
+        # Calculate top-k accuracy for each sample and patch
+        topk_accuracy = correct_predictions.float().sum(dim=1)# / k
+        topk_accuracy = topk_accuracy.sum() / (B * L)
+
+        topk_accuracies[f'Sim Top{k} Accuracy'] = topk_accuracy * 100
+
+    return topk_accuracies

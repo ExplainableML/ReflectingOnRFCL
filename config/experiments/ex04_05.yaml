@@ -1,0 +1,21 @@
+# @package _global_
+
+defaults:
+  - vit_lls
+  - _self_
+
+wandb:
+  notes: "LLS without freezing of old prompts"
+
+experiment: "ex04_05"
+
+module:
+  debug: False
+  model:
+    backbone_kwargs:
+      lls_freeze: False
+
+accelerator: gpu
+
+
+

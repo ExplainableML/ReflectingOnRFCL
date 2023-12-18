@@ -64,11 +64,12 @@ class MyModule(Module):
     def setup_model(self):
         super().setup_model()
 
-        if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP'):
+        if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_cls == 'LLS':
             if self.cfg.model.freeze:
-                # all parameters are frozen for original vit model
-                for p in self.query_function.parameters():
-                    p.requires_grad = False
+                if self.query_function is not None:
+                    # all parameters are frozen for original vit model
+                    for p in self.query_function.parameters():
+                        p.requires_grad = False
 
                 # freeze args.freeze[blocks, patch_embed, cls_token] parameters
                 for n, p in self.model.backbone.named_parameters():
@@ -76,7 +77,7 @@ class MyModule(Module):
                         p.requires_grad = False
             n_parameters = sum(p.numel() for p in self.model.backbone.parameters() if p.requires_grad)
             logging.info(f'number of params: {n_parameters}')
-        else:
+        elif self.cfg.pet_cls.startswith('LAE'):
             if getattr(self, "pets_emas", None) is None:
                 freeze(self.model.backbone)
                 self.pets_emas = nn.ModuleList([])
@@ -92,6 +93,9 @@ class MyModule(Module):
                     self.cfg.model.query_kwargs.adapt_query:
                 self.query_pets = self.create_pets_vit(self.cfg.query_pet_cls, self.cfg.query_pet_kwargs)
                 self.attach_pets(self.query_pets, to='query')
+        elif self.cfg.pet_cls == 'LLS':
+            n_parameters = sum(p.numel() for p in self.model.backbone.parameters() if p.requires_grad)
+            logging.info(f'number of params: {n_parameters}')
         self.train_acc = Accuracy().to(self.device)
         self.loss_fn = nn.CrossEntropyLoss()
         if self.cfg.model.adapt_query:
@@ -281,6 +285,20 @@ class MyModule(Module):
     def pre_train_epoch(self):
         self.train_acc.reset()
 
+        if self.cfg.pet_cls == 'LLS':
+            if self.current_epoch == 0 and self.cfg.num_freeze_epochs > 0:
+                for prompt in self.model.backbone.prompt.prompt_pool:
+                    prompt.requires_grad_(False)
+                logging.info("===> Freeze pets")
+            elif self.current_epoch == self.cfg.num_freeze_epochs:
+                if self.cfg.model.backbone_kwargs.lls_freeze:
+                    self.model.backbone.prompt.prompt_pool[-1].requires_grad_(True)
+                else:
+                    for prompt in self.model.backbone.prompt.prompt_pool:
+                        prompt.requires_grad_(True)
+                logging.info("===> Unfreeze pets")
+            return
+
         if self.current_task == 0 or self.cfg.num_freeze_epochs < 1:
             return
 
@@ -358,6 +376,8 @@ class MyModule(Module):
         else:
             num_old_classes = self.datamodule.num_old_classes
         if self.cfg.pet_cls.startswith("L2P") or self.cfg.pet_cls.startswith("DP"):
+            if self.cfg.model.backbone_kwargs.embedding_key == 'oracle':
+                self.model.backbone.prompt.current_labels = batch[1]
             with torch.no_grad():
                 if self.query_function is not None:
                     output = self.query_function(batch[0])
@@ -365,6 +385,9 @@ class MyModule(Module):
                 else:
                     cls_features = None
             output = self((batch[0], cls_features))
+            logits = output['logits']
+        elif self.cfg.pet_cls == 'LLS':
+            output = self(batch[0])
             logits = output['logits']
         else:
             if self.cfg.pet_kwargs.embed_key == "cls":
@@ -414,7 +437,7 @@ class MyModule(Module):
         return loss, loss_dict
 
     def post_train_step(self):
-        if not (self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP')):
+        if not (self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_cls.startswith('LLS')):
             for idx, ema in enumerate(reversed(self.pets_emas)):
                 if idx == 0:  # the last one
                     ema.update(self.pets)
@@ -446,6 +469,8 @@ class MyModule(Module):
                             for pet in pet_ema.module:
                                 pet.current_labels = batch[1]
             if self.cfg.pet_cls.startswith("L2P") or self.cfg.pet_cls.startswith("DP"):
+                if self.cfg.model.backbone_kwargs.embedding_key == 'oracle':
+                    self.model.backbone.prompt.current_labels = batch[1]
                 if self.query_function is not None:
                     output = self.query_function(batch[0])
                     cls_features = output['pre_logits']
@@ -454,6 +479,13 @@ class MyModule(Module):
                 output = self((input, cls_features))
                 prompts.append(output['prompted_embedding'][:, 1:output['total_prompt_len'] + 1, :].to('cpu'))
                 labels.append(batch[1].to('cpu'))
+                output = output['logits']
+                pred_on.append(output.argmax(dim=1))
+                pred_off.append(output.argmax(dim=1))
+            elif self.cfg.pet_cls == "LLS":
+                output = self(input)
+                labels.append(batch[1].to('cpu'))
+                prompts.append(output['sim'].to('cpu'))
                 output = output['logits']
                 pred_on.append(output.argmax(dim=1))
                 pred_off.append(output.argmax(dim=1))
@@ -518,7 +550,7 @@ class MyModule(Module):
                 return super().configure_optimizer(self.query_function)
             else:
                 return super().configure_optimizer(self.query_pets)
-        if self.cfg.pet_cls in ["L2P", "DP"]:
+        if self.cfg.pet_cls in ["L2P", "DP", "LLS"]:
             return super().configure_optimizer(self.model.head, self.model.backbone)
         elif self.cfg.model.head == "KMeansHead" and self.cfg.pet_cls == "GDumb":
             return super().configure_optimizer(self.model.backbone)
@@ -526,9 +558,6 @@ class MyModule(Module):
             return super().configure_optimizer(self.model.head)
         else:
             return super().configure_optimizer(self.model.head, self.pets)
-
-
-
 
 
 @hydra.main(version_base=None, config_path='config/experiments/')
