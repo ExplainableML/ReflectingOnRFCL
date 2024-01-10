@@ -6,8 +6,10 @@ from typing import Any, Dict, List
 
 import torch.nn as nn
 
+from timm.models import vision_transformer as vit
+
 from .avg_token import AvgToken
-from .backbone import vit_lae, vit_l2p, vit_dp, vit_lls
+from .backbone import vit_lae, vit_dp, vit_lls, vit_l2p
 from .head.dynamic_simple import DynamicSimpleHead
 from .head.kmeans import KMeansHead
 from .utils import freeze, unfreeze
@@ -18,6 +20,7 @@ _BACKBONE = {
     "ViT-B_16_l2p": vit_l2p.vit_base_patch16_224_in21k,
     "ViT-B_16_dp": vit_dp.vit_base_patch16_224_in21k,
     "ViT-B_16_lls": vit_lls.vit_base_patch16_224_in21k,
+    "ViT-B_16_ft": vit_l2p.vit_base_patch16_224_in21k
 }
 
 

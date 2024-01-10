@@ -95,7 +95,9 @@ class MyModule(Module):
                 self.attach_pets(self.query_pets, to='query')
         elif self.cfg.pet_cls == 'LLS':
             n_parameters = sum(p.numel() for p in self.model.backbone.parameters() if p.requires_grad)
-            logging.info(f'number of params: {n_parameters}')
+            logging.info(f'number of prompt params: {n_parameters}')
+            n_parameters = sum(p.numel() for p in self.model.head.parameters() if p.requires_grad)
+            logging.info(f'number of head params: {n_parameters}')
         self.train_acc = Accuracy().to(self.device)
         self.loss_fn = nn.CrossEntropyLoss()
         if self.cfg.model.adapt_query:
@@ -285,6 +287,14 @@ class MyModule(Module):
     def pre_train_epoch(self):
         self.train_acc.reset()
 
+        if self.cfg.adapt_tasks != 'all' and self.current_task not in self.cfg.adapt_tasks:
+            if hasattr(self.model.backbone, 'prompt'):
+                freeze(self.model.backbone.prompt)
+            else:
+                freeze(self.pets)
+            logging.info("===> Freeze pets for task {}".format(self.current_task))
+            return
+
         if self.cfg.pet_cls == 'LLS':
             if self.current_epoch == 0 and self.cfg.num_freeze_epochs > 0:
                 for prompt in self.model.backbone.prompt.prompt_pool:
@@ -299,7 +309,7 @@ class MyModule(Module):
                 logging.info("===> Unfreeze pets")
             return
 
-        if self.current_task == 0 or self.cfg.num_freeze_epochs < 1:
+        if (not self.cfg.freeze_first_task and self.current_task == 0) or self.cfg.num_freeze_epochs < 1:
             return
 
         if self.current_epoch == 0:
@@ -371,7 +381,7 @@ class MyModule(Module):
     def train_step(
             self, batch, batch_idx
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        if self.cfg.pet_cls == 'GDumb':
+        if self.cfg.pet_cls == 'GDumb' or self.datamodule.memory is not None:
             num_old_classes = 0
         else:
             num_old_classes = self.datamodule.num_old_classes
@@ -387,6 +397,8 @@ class MyModule(Module):
             output = self((batch[0], cls_features))
             logits = output['logits']
         elif self.cfg.pet_cls == 'LLS':
+            if self.cfg.model.backbone_kwargs.embedding_key.endswith('oracle') or self.cfg.model.backbone_kwargs.embedding_key.startswith('masked'):
+                self.model.backbone.prompt.current_labels = batch[1]
             output = self(batch[0])
             logits = output['logits']
         else:
@@ -405,6 +417,14 @@ class MyModule(Module):
         self.train_acc.update(logits, batch[1])
         logits = logits[:, num_old_classes:]
         target = batch[1] - num_old_classes
+        if num_old_classes == 0 and False:
+            batch_size, num_classes = logits.size()
+            task_indices = batch[1] // self.datamodule.cfg.num_increment_classes
+            start_class_indices = task_indices * self.datamodule.cfg.num_increment_classes
+            start_class_indices_list = start_class_indices.tolist()
+            for i in range(batch_size):
+                logits[i, :start_class_indices_list[i]] = float("-inf")
+
         loss = self.loss_fn(logits, target)
         if not (self.cfg.pet_cls.startswith("LAE") or self.cfg.pet_cls.startswith(
                 "Prompt")) and self.cfg.pet_kwargs.pull_constraint:
@@ -437,7 +457,8 @@ class MyModule(Module):
         return loss, loss_dict
 
     def post_train_step(self):
-        if not (self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_cls.startswith('LLS')):
+        if not (self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or
+                self.cfg.pet_cls.startswith('LLS') or self.cfg.pet_cls == 'None'):
             for idx, ema in enumerate(reversed(self.pets_emas)):
                 if idx == 0:  # the last one
                     ema.update(self.pets)
@@ -446,14 +467,14 @@ class MyModule(Module):
 
     def eval_epoch(self, loader):
         task_ranges = []
-        n_tasks = self.current_task + 1
+        n_tasks = min(self.current_task + 1, self.datamodule.cfg.num_classes//self.datamodule.cfg.num_increment_classes)
         for t in range(n_tasks):
             s = task_ranges[-1][-1] + 1 if task_ranges else 0
             e = s + self.datamodule.num_classes_of(t)
             task_ranges.append(list(range(s, e)))
 
         pred_on, pred_off, pred_ens, gts = [], [], [], []
-        prompts, labels = [], []
+        prompts, labels, sim = [], [], []
         for _, batch in enumerate(loader):
             # if self.cfg.debug and _ > 1:
             #    break
@@ -483,9 +504,11 @@ class MyModule(Module):
                 pred_on.append(output.argmax(dim=1))
                 pred_off.append(output.argmax(dim=1))
             elif self.cfg.pet_cls == "LLS":
+                if self.cfg.model.backbone_kwargs.embedding_key.endswith('oracle') or self.cfg.model.backbone_kwargs.embedding_key.startswith('masked'):
+                    self.model.backbone.prompt.current_labels = batch[1]
                 output = self(input)
                 labels.append(batch[1].to('cpu'))
-                prompts.append(output['sim'].to('cpu'))
+                sim.append(output['sim'].to('cpu'))
                 output = output['logits']
                 pred_on.append(output.argmax(dim=1))
                 pred_off.append(output.argmax(dim=1))
@@ -497,17 +520,18 @@ class MyModule(Module):
                 output, bs = self(input), input.shape[0]
                 pred_on.append(output.argmax(dim=1))
                 output_emas = [output.softmax(dim=1)]
-                for ema in self.pets_emas:
-                    self.attach_pets(ema.module)
-                    output_emas.append(self(input).softmax(dim=1))
+                if hasattr(self, 'pets_emas'):
+                    for ema in self.pets_emas:
+                        self.attach_pets(ema.module)
+                        output_emas.append(self(input).softmax(dim=1))
 
-                for oe in output_emas[1:]:
-                    pred_off.append(oe.argmax(dim=1))
-                    break
+                    for oe in output_emas[1:]:
+                        pred_off.append(oe.argmax(dim=1))
+                        break
 
-                if self.cfg.eval_only_emas and len(output_emas) > 1:
-                    output_emas = output_emas[1:]
-                self.attach_pets(self.pets)
+                    if self.cfg.eval_only_emas and len(output_emas) > 1:
+                        output_emas = output_emas[1:]
+                    self.attach_pets(self.pets)
                 output = torch.stack(output_emas, dim=-1).max(dim=-1)[0]
 
             self.val_acc.update(output, target)
@@ -521,9 +545,14 @@ class MyModule(Module):
 
             pred_ens.append(output.argmax(dim=1))
             gts.append(target)
+        pred_on = torch.cat(pred_on)
         labels = torch.cat(labels) if len(labels) else None
         prompts = torch.cat(prompts) if len(prompts) else None
-        return pred_on, pred_off, pred_ens, gts, prompts, labels
+        if self.cfg.pet_cls == 'LLS':
+            prompt_pool = self.model.backbone.prompt.prompt_pool
+            prompts = torch.cat([param for param in prompt_pool], dim=1)
+        sim = torch.cat(sim) if len(sim) else None
+        return pred_on, pred_off, pred_ens, gts, sim, prompts, labels
 
     def post_eval_epoch(self, result):
         super().post_eval_epoch()
@@ -531,14 +560,16 @@ class MyModule(Module):
             for pet in self.pets:
                 pet.log_key_stats = False
                 pet.mode = 'train'
+        if self.cfg.pet_cls == "L2P" and self.cfg.model.backbone_kwargs.prompt_pool == 'flex':
+            self.model.backbone.prompt.mode_train = True
         if self.current_task == 0 or not self.cfg.debug:
             return
 
-        pred_on, pred_off, pred_ens, gts, prompts, labels = result
-        pred_on = torch.cat(pred_on)
-        pred_off = torch.cat(pred_off) if len(pred_off) else pred_on[:0]
-        pred_ens = torch.cat(pred_ens)
-        gts = torch.cat(gts)
+        # pred_on, pred_off, pred_ens, gts, prompts, labels = result
+        # pred_on = torch.cat(pred_on)
+        # pred_off = torch.cat(pred_off) if len(pred_off) else pred_on[:0]
+        # pred_ens = torch.cat(pred_ens)
+        # gts = torch.cat(gts)
         # torch.save(pred_on, f=f"{self.trainer.ckpt_dir}/pred_on.pt")
         # torch.save(pred_off, f=f"{self.trainer.ckpt_dir}/pred_off.pt")
         # torch.save(pred_ens, f=f"{self.trainer.ckpt_dir}/pred_ens.pt")

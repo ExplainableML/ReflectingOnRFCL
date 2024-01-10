@@ -113,11 +113,13 @@ class Trainer(TrainerABC):
 
         dm = self.datamodule
         for dm.current_task in range(dm.current_task, dm.num_tasks):
+            logging.info(f"****** Task {dm.current_task} ******")
             self.setup_task()
             self.run_task(mode)
             if mode == "eval":
                 break
-        if self.module.cfg.pet_cls == "GDumb":
-            print('memtrain')
+        if self.module.cfg.pet_cls == "GDumb" or self.datamodule.cfg.memory.algo_name == "pdumb":
+            self.datamodule.current_task += 1
+            logging.info(f"****** Training on Memory ******")
             self.run_task('memtrain')
-        print('done')
+        logging.info(f"****** It'S Done ******")

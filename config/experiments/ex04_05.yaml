@@ -13,7 +13,7 @@ module:
   debug: False
   model:
     backbone_kwargs:
-      lls_freeze: False
+      lls_freeze: True
 
 accelerator: gpu
 

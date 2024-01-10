@@ -51,6 +51,7 @@ class App:
     def main(self, args):
         if not self.config.module.debug:
             wandb.init(project=self.config.wandb.project,
+                       entity=self.config.wandb.entity,
                        notes=self.config.wandb.notes,
                        config=OmegaConf.to_container(self.config, resolve=True, throw_on_missing=True),
                        settings=wandb.Settings(_service_wait=300))

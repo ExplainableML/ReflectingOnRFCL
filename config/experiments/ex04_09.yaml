@@ -1,0 +1,28 @@
+# @package _global_
+
+defaults:
+  - vit_lls
+  - _self_
+
+wandb:
+  notes: "LLS using only the top-k classes"
+
+experiment: "ex04_09"
+
+module:
+  debug: False
+  model:
+    backbone_kwargs:
+      lls_topk: 5
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      module.model.backbone_kwargs.lls_topk: all,1,2,5,10
+
+
+
+
+

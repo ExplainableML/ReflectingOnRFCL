@@ -4,6 +4,9 @@ from typing import List
 import torch
 import torch.nn as nn
 import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import plotly.express as px
 from ..model.head.kmeans import KMeansHead
 
 
@@ -101,7 +104,7 @@ def calculate_lls_stats(distances, targets, k_values=[1, 5, 10]):
     distances_flat = distances.view(B * L, num_classes)
     targets_flat = targets.repeat_interleave(L).view(B * L, 1)
 
-    topk_accuracies = {}
+    lls_stats = {}
 
     for k in k_values:
         # Get the top-k predictions and indices
@@ -114,6 +117,17 @@ def calculate_lls_stats(distances, targets, k_values=[1, 5, 10]):
         topk_accuracy = correct_predictions.float().sum(dim=1)# / k
         topk_accuracy = topk_accuracy.sum() / (B * L)
 
-        topk_accuracies[f'Sim Top{k} Accuracy'] = topk_accuracy * 100
+        lls_stats[f'Sim Top{k} Accuracy'] = topk_accuracy.item() * 100
 
-    return topk_accuracies
+    # compute average class similarities
+    class_similarities = torch.zeros(num_classes, num_classes)
+    for i in range(num_classes):
+        class_similarities[i, :] = distances_flat[targets_flat.squeeze(-1) == i, :].mean(dim=0)
+    # create heatmap
+    fig = px.imshow(class_similarities.cpu().numpy(), zmin=0, zmax=1, color_continuous_scale='RdBu')
+    #fig, ax = plt.subplots(figsize=(12, 10))
+    #sns.heatmap(class_similarities, annot=True, fmt='.2f', ax=ax, cmap='RdBu')
+    #ax.set_title('Average Class Similarities', fontsize=16)
+    lls_stats['Class Similarities'] = fig
+    #fig.savefig('class_similarities.png')
+    return lls_stats

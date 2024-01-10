@@ -334,8 +334,9 @@ class VisionTransformer(nn.Module):
             embed_dim=768, depth=12, num_heads=12, mlp_ratio=4., qkv_bias=True, init_values=None,
             class_token=True, no_embed_class=False, fc_norm=None, drop_rate=0., attn_drop_rate=0., drop_path_rate=0.,
             weight_init='', embed_layer=PatchEmbed, norm_layer=None, act_layer=None, block_fn=Block,
-            prompt_init='zero', prompt_pool=False, proj_dim=64, num_increment_classes=10, lls_layer=1, embedding_key='lls',
-            lls_use_stats=True, lls_temp=1e3, lls_proj='linear', lls_freeze=True):
+            prompt_init='zero', prompt_mode='add', prompt_len=1, proj_dim=64, num_increment_classes=10, lls_layer=1, embedding_key='lls',
+            lls_use_stats=True, lls_temp=1e3, lls_proj='linear', lls_freeze=True, lls_topk='all',
+            lls_patchwise_prompt=False, lls_patchwise_stats=True):
         """
         Args:
             img_size (int, tuple): input image size
@@ -383,15 +384,18 @@ class VisionTransformer(nn.Module):
 
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim)) if class_token else None
         embed_len = num_patches if no_embed_class else num_patches + self.num_prefix_tokens
+        embed_len += prompt_len * lls_topk if prompt_mode == 'prepend' else 0
         self.embed_len = embed_len
         self.pos_embed = nn.Parameter(torch.randn(1, embed_len, embed_dim) * .02)
         self.pos_drop = nn.Dropout(p=drop_rate)
 
-        self.prompt_pool = prompt_pool
+        self.prompt_mode = prompt_mode
         self.prompt_init = prompt_init
         self.lls_layer = lls_layer
 
-        self.prompt = PromptPoolLLS(embed_dim, num_patches, proj_dim, prompt_init, num_increment_classes, lls_proj, lls_temp, lls_use_stats, lls_freeze)
+        self.prompt = PromptPoolLLS(embed_dim, num_patches, proj_dim, prompt_init, prompt_mode, prompt_len, num_increment_classes, embedding_key,
+                                    lls_proj, lls_temp, lls_use_stats, lls_freeze, lls_topk, lls_patchwise_prompt,
+                                    lls_patchwise_stats)
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         self.blocks = nn.Sequential(*[

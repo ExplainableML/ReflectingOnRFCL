@@ -1,0 +1,35 @@
+# @package _global_
+
+defaults:
+  - vit_l2p
+  - _self_
+
+wandb:
+  notes: "Only adapt during the first task using a fixed prompt"
+
+experiment: "ex06_01"
+
+module:
+  debug: True
+  model:
+    backbone_kwargs:
+      prompt_pool: False
+      pool_size: 0
+      prompt_length: 25
+      top_k: 0
+      head_type: token
+  pet_kwargs:
+    pull_constraint: False
+  adapt_tasks:
+    - 0
+  freeze_first_task: True
+  num_epochs: 5
+  num_freeze_epochs: 3
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      module.num_freeze_epochs: 3,4
+

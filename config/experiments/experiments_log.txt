@@ -1,3 +1,4 @@
+# ex01: Baselines and PoolLoRA Experiments
 ex01_00 - Initial test of a PoolLoRA model on CIFAR-100
 ex01_01 - Ablation of the embed key in PoolLoRA
 ex01_02 - Ablation of the kop-k parameter in PoolLoRA
@@ -46,9 +47,29 @@ ex02_11 - Prompt Generation with diversity objective
 ex03_01 - Initial test of Two Step Approach
 ex03_02 - Query adaptation with barlow twins
 ex03_03 - L2P with fine tuned query
+ex03_04 - Prompt Diversity with L2P
+ex03_05 - L2P with oracle prompt
 
 # ex04: Continual Adaptation Through Low-Level Statistics
 ex04_01 - Initial test of learning to prompt using low level stats
 ex04_02 - LLS test with one frozen epoch
 ex04_03 - Baseline with prompts added to embeddings
 ex04_05 - LLS without freezing of old prompts
+ex04_06 - LLS prompt init ablation
+ex04_07 - Prompt temperature ablation
+ex04_08 - LLS with best current config
+ex04_09 - LLS using only the top-k classes
+ex04_10 - LLS class and patch wise prompts
+ex04_11 - LLS without patch-wise stats
+ex04_12 - LLS with oracle sims
+ex04_13 - LLS with masked oracle sims
+ex04_14 - LLS with prepended prompts
+
+# ex05: Introducing a Memory Buffer for Continual Adaptation
+ex05_01 - Initial experiment for LLS with memory
+ex05_02 - L2P with memory
+ex05_03 - Sanity check of vanilla baseline with memory
+ex05_04 - Sanity check of vanilla baseline with memory w logit masking
+ex05_05 - Sanity check of vanilla baseline with random memory
+ex05_06 - Sanity check of vanilla baseline without memory
+ex05_07 - L2P with fine-tuned query and memory

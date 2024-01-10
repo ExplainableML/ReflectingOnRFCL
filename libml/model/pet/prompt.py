@@ -2,6 +2,7 @@
 
 from typing import Optional
 
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -100,16 +101,20 @@ class PromptGenerator(nn.Module):
 
 
 class PromptL2P(nn.Module):
-    def __init__(self, length=5, embed_dim=768, prompt_init='uniform'):
+    def __init__(self, length=5, embed_dim=768, prompt_init='uniform', prompt_pos='start'):
         super().__init__()
 
         self.length = length
         self.embed_dim = embed_dim
         self.prompt_init = prompt_init
+        self.prompt_position = prompt_pos
 
         prompt_shape = (length, embed_dim)
         if prompt_init == 'zero':
             self.prompt = nn.Parameter(torch.zeros(prompt_shape))
+        if prompt_init == 'normal':
+            self.prompt = nn.Parameter(torch.zeros(prompt_shape))
+            nn.init.normal_(self.prompt, mean=0, std=1 / math.sqrt(embed_dim))
         elif prompt_init == 'uniform':
             self.prompt = nn.Parameter(torch.randn(prompt_shape))
             nn.init.uniform_(self.prompt, -1, 1)
@@ -127,7 +132,100 @@ class PromptL2P(nn.Module):
 
         # The input with the prompt concatenated to the front. [B, prompt+token, C]
         out['total_prompt_len'] = batched_prompt.shape[1]
-        out['prompted_embedding'] = torch.cat([batched_prompt, x_embed], dim=1)
+        if self.prompt_position == 'start':
+            out['prompted_embedding'] = torch.cat([batched_prompt, x_embed], dim=1)
+        elif self.prompt_position == 'end':
+            out['prompted_embedding'] = torch.cat([x_embed, batched_prompt], dim=1)
+        elif self.prompt_position == 'add':
+            assert self.length == 1
+            out['prompted_embedding'] = x_embed + self.prompt.squeeze(0)
+        else:
+            raise NotImplementedError
+
+        return out
+
+    def reduce(self, x: torch.Tensor):
+        return x
+
+
+class PromptFlex(nn.Module):
+    def __init__(self, length=5, embed_dim=768, prompt_init='uniform', prompt_pos='start', prompt_agg='avg'):
+        super().__init__()
+
+        self.length = length
+        self.embed_dim = embed_dim
+        self.prompt_init = prompt_init
+        self.prompt_position = prompt_pos
+        self.prompt_agg = prompt_agg
+        self.mode_train = True
+        self.alpha = 0.1  # decay for exp avg aggregation
+
+        self.prompt = nn.ParameterList()
+        if prompt_agg == 'stack':
+            base_prompt = nn.Parameter(torch.zeros((length, embed_dim)))
+            nn.init.uniform_(base_prompt, -1, 1)
+            self.base_prompt = base_prompt.detach()
+        else:
+            self.base_prompt = None
+
+    def add_prompt(self):
+        prompt_shape = (self.length, self.embed_dim)
+        if self.prompt_init == 'zero':
+            self.prompt.append(nn.Parameter(torch.zeros(prompt_shape)))
+        elif self.prompt_init == 'uniform':
+            self.prompt.append(nn.Parameter(torch.randn(prompt_shape)))
+            nn.init.uniform_(self.prompt[-1], -1, 1)
+
+    def l2_normalize(self, x, dim=None, epsilon=1e-12):
+        """Normalizes a given vector or matrix."""
+        square_sum = torch.sum(x ** 2, dim=dim, keepdim=True)
+        x_inv_norm = torch.rsqrt(torch.maximum(square_sum, torch.tensor(epsilon, device=x.device)))
+        return x * x_inv_norm
+
+    def forward(self, x_embed, prompt_mask=None, cls_features=None):
+        out = dict()
+
+        if self.mode_train:
+            if self.prompt_agg == 'stack':
+                assert self.base_prompt is not None
+                prompt = self.base_prompt
+                prompt[len(self.prompt) - 1, :] = self.prompt[-1][len(self.prompt) - 1, :]
+            else:
+                prompt = self.prompt[-1]
+        else:
+            if self.prompt_agg == 'avg':
+                task_prompts = [p for p in self.prompt]
+                prompt = torch.stack(task_prompts).mean(dim=0)
+            elif self.prompt_agg.startswith('wavg'):
+                num_tasks = len(self.prompt)
+                if self.prompt_agg.endswith('lin'):
+                    num_tasks += 1
+                    weights = [((num_tasks - i) / sum(range(1, num_tasks + 1))) for i in range(1, num_tasks + 1)]
+                    weights = weights[:-1]
+                elif self.prompt_agg.endswith('exp'):
+                    weights = [math.exp(-self.alpha * i) for i in range(1, num_tasks + 1)]
+                    weights = weights / sum(weights)
+                else:
+                    raise NotImplementedError
+                task_prompts = [self.prompt[i] * weights[i] for i in range(num_tasks)]
+                prompt = torch.stack(task_prompts).sum(dim=0)
+            elif self.prompt_agg == 'stack':
+                prompt = self.base_prompt
+                for i in range(len(self.prompt)):
+                    prompt[i, :] = self.prompt[i][i, :]
+            else:
+                raise NotImplementedError
+
+        batched_prompt = prompt.unsqueeze(0).expand(x_embed.shape[0], -1, -1)
+
+        # The input with the prompt concatenated to the front. [B, prompt+token, C]
+        out['total_prompt_len'] = batched_prompt.shape[1]
+        if self.prompt_position == 'start':
+            out['prompted_embedding'] = torch.cat([batched_prompt, x_embed], dim=1)
+        elif self.prompt_position == 'end':
+            out['prompted_embedding'] = torch.cat([x_embed, batched_prompt], dim=1)
+        else:
+            raise NotImplementedError
 
         return out
 
@@ -453,18 +551,27 @@ class EPrompt(nn.Module):
 
 
 class PromptPoolLLS(nn.Module):
-    def __init__(self, embed_dim=768, num_patches=196, proj_dim=64, prompt_init='zero', num_increment_classes=10,
-                 projection='linear', temperature=1e3, use_stats=True, freeze_old=True):
+    def __init__(self, embed_dim=768, num_patches=196, proj_dim=64, prompt_init='zero', prompt_mode='add', prompt_len=1,
+                 num_increment_classes=10,
+                 embedding_key='lls', projection='linear', temperature=1e3, use_stats=True, freeze_old=True, top_k='all',
+                 patch_wise_prompt=False, patch_wise_stats=True):
         super().__init__()
         self.embed_dim = embed_dim
         self.num_patches = num_patches
         self.proj_dim = proj_dim
         self.prompt_init = prompt_init
+        self.prompt_mode = prompt_mode
+        self.prompt_len = prompt_len
+        self.embedding_key = embedding_key
         self.temperature = temperature
         self.use_stats = use_stats
         self.freeze_old = freeze_old
         self.current_labels = None
+        self.current_task = None
         self.num_increment_classes = num_increment_classes
+        self.top_k = top_k
+        self.patch_wise_prompt = patch_wise_prompt
+        self.patch_wise_stats = patch_wise_stats
         self.last_class = 0
 
         self.class_patch_embeddings = None
@@ -482,6 +589,10 @@ class PromptPoolLLS(nn.Module):
             self.projectors = nn.Identity()
         else:
             raise NotImplementedError
+        if embedding_key.endswith('oracle'):
+            self.oracle_sims = torch.load('data/cifar100_class_sim.pt')
+        if self.prompt_mode == 'prepend':
+            assert self.top_k != 'all' and self.patch_wise_stats is False and self.patch_wise_prompt is False
 
     def l2_normalize(self, x, dim=None, epsilon=1e-12):
         """Normalizes a given vector or matrix."""
@@ -490,25 +601,37 @@ class PromptPoolLLS(nn.Module):
         return x * x_inv_norm
 
     def init_stats(self):
+        num_patches = self.num_patches if self.patch_wise_stats else 1
         if self.stats_mean is None and self.stats_cov is None and self.class_counts is None and self.class_patch_embeddings is None:
-            self.stats_mean = torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim)
-            self.stats_cov = torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, self.proj_dim)
-            self.stats_inv_cov = torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, self.proj_dim)
-            self.class_counts = torch.zeros(self.num_increment_classes, self.num_patches)
+            self.stats_mean = torch.zeros(self.num_increment_classes, num_patches, self.proj_dim)
+            self.stats_cov = torch.zeros(self.num_increment_classes, num_patches, self.proj_dim, self.proj_dim)
+            self.stats_inv_cov = torch.zeros(self.num_increment_classes, num_patches, self.proj_dim, self.proj_dim)
+            self.class_counts = torch.zeros(self.num_increment_classes, num_patches)
             self.class_patch_embeddings = {c: None for c in range(self.num_increment_classes)}
         else:
-            self.stats_mean = torch.cat([self.stats_mean, torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, device=self.stats_mean.device)])
-            self.stats_cov = torch.cat([self.stats_cov, torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim, self.proj_dim, device=self.stats_cov.device)])
+            self.stats_mean = torch.cat([self.stats_mean,
+                                         torch.zeros(self.num_increment_classes, num_patches, self.proj_dim, device=self.stats_mean.device)])
+            self.stats_cov = torch.cat([self.stats_cov,
+                                        torch.zeros(self.num_increment_classes, num_patches, self.proj_dim, self.proj_dim, device=self.stats_cov.device)])
             self.stats_inv_cov = torch.cat([self.stats_inv_cov,
-                                        torch.zeros(self.num_increment_classes, self.num_patches, self.proj_dim,
-                                                    self.proj_dim, device=self.stats_cov.device)])
-            self.class_counts = torch.cat([self.class_counts, torch.zeros(self.num_increment_classes, self.num_patches, device=self.class_counts.device)])
+                                        torch.zeros(self.num_increment_classes, num_patches, self.proj_dim, self.proj_dim, device=self.stats_cov.device)])
+            self.class_counts = torch.cat([self.class_counts,
+                                           torch.zeros(self.num_increment_classes, num_patches, device=self.class_counts.device)])
             for c in range(self.num_increment_classes):
                 self.class_patch_embeddings = {c: None for c in range(self.last_class, self.num_increment_classes + self.last_class)}
 
     def init_prompt_pool(self):
+        num_patches = self.num_patches if self.patch_wise_prompt else 1
+        if self.prompt_mode == 'prepend':
+            num_patches = self.prompt_len
         if self.prompt_init == 'zero':
-            new_prompt_pool = nn.Parameter(torch.zeros(self.num_increment_classes, self.embed_dim))
+            new_prompt_pool = nn.Parameter(torch.zeros(num_patches, self.num_increment_classes, self.embed_dim))
+        elif self.prompt_init == 'uniform':
+            new_prompt_pool = nn.Parameter(torch.randn(num_patches, self.num_increment_classes, self.embed_dim))
+            nn.init.uniform_(new_prompt_pool, -1, 1)
+        elif self.prompt_init == 'zero_mean':
+            new_prompt_pool = nn.Parameter(torch.zeros(num_patches, self.num_increment_classes, self.embed_dim))
+            nn.init.normal_(new_prompt_pool, mean=0.0, std=0.01)
         else:
             raise NotImplementedError
         if self.prompt_pool is None:
@@ -523,28 +646,6 @@ class PromptPoolLLS(nn.Module):
         self.init_stats()
         self.init_prompt_pool()
 
-    def update_stats_online(self, x_embed, targets):
-        x_embed = self.projectors(x_embed)
-        B, L, C = x_embed.shape
-
-        classes = torch.unique(targets)
-        for c in classes:
-            for p in range(self.num_patches):
-                patch_embeddings = x_embed[targets == c, p]  # N, C
-                N = patch_embeddings.shape[0]
-
-                new_mean = torch.mean(patch_embeddings, dim=0)  # C
-                self.stats_mean[c][p] += torch.sum(patch_embeddings, dim=0)
-
-                delta = patch_embeddings - new_mean  # N, C
-                new_cov = torch.sum(torch.bmm(delta.unsqueeze(2), delta.unsqueeze(1)), dim=0) # C, C
-                self.stats_cov[c][p] += new_cov
-
-                self.class_counts[c][p] += N
-
-        self.stats_mean = self.stats_mean.to(x_embed.device)
-        self.stats_cov = self.stats_cov.to(x_embed.device)
-
     def update_stats(self, x_embed, targets):
         if not self.use_stats:
             return
@@ -552,6 +653,8 @@ class PromptPoolLLS(nn.Module):
 
         classes = torch.unique(targets)
         for c in classes:
+            if c < self.last_class:
+                continue
             patch_embeddings = x_embed[targets == c].cpu()
             if self.class_patch_embeddings[c.item()] is None:
                 self.class_patch_embeddings[c.item()] = patch_embeddings
@@ -572,9 +675,9 @@ class PromptPoolLLS(nn.Module):
             cov += torch.eye(C).to(cov.device) * epsilon
             cholesky_factor = torch.linalg.cholesky(cov)
             inv_cov = torch.cholesky_inverse(cholesky_factor, upper=False)
-            self.stats_mean[c] = mean
-            self.stats_cov[c] = cov.view(N, L, C, C).mean(dim=0)
-            self.stats_inv_cov[c] = inv_cov.view(N, L, C, C).mean(dim=0)
+            self.stats_mean[c] = mean if self.patch_wise_stats else mean.mean(dim=0).unsqueeze(0)
+            self.stats_cov[c] = cov.view(N, L, C, C).mean(dim=0) if self.patch_wise_stats else cov.mean(dim=0).unsqueeze(0)
+            self.stats_inv_cov[c] = inv_cov.view(N, L, C, C).mean(dim=0) if self.patch_wise_stats else inv_cov.mean(dim=0).unsqueeze(0)
         self.last_class += self.num_increment_classes
 
     def forward(self, x_embed, patch_features):
@@ -583,26 +686,54 @@ class PromptPoolLLS(nn.Module):
         B, L, C = x_embed.shape
         n_classes = self.stats_mean.shape[0]
         dist = torch.zeros(B, L, n_classes, device=x_embed.device)
-        if self.use_stats:
+        if self.use_stats and self.embedding_key.endswith('lls'):
             for c in range(n_classes):
-                dist[:, :, c] = batch_mahalanobis(patch_features, self.stats_mean[c].to(x_embed.device), self.stats_inv_cov[c].to(x_embed.device))
+                dist[:, :, c] = self.batch_mahalanobis(patch_features, c)
             dist = dist / self.temperature
             sim = torch.exp(-dist)
+        elif self.embedding_key.endswith('oracle'):
+            assert self.oracle_sims is not None and self.current_labels is not None
+            all_sim = self.oracle_sims[:n_classes, :n_classes].unsqueeze(1).to(x_embed.device)
+            sim = all_sim[self.current_labels, :, :]
         else:
             sim = torch.ones_like(dist)
-        sim = sim / torch.sum(sim, dim=2).unsqueeze(2)
 
+        if self.embedding_key.startswith('masked'):
+            assert self.current_labels is not None
+            mask = torch.zeros_like(sim)
+            task_ranges = torch.ceil((self.current_labels+1) / self.num_increment_classes) * self.num_increment_classes
+            for r, task_range in enumerate(task_ranges):
+                mask[r, :, :task_range.int()] = 1
+            sim = sim * mask
+
+        if self.top_k != 'all':
+            assert isinstance(self.top_k, int)
+            # set the similarities of all but the top k to 0
+            top_k_sim, _ = torch.topk(sim, self.top_k, dim=2)
+            sim[sim < top_k_sim[:, :, -1].unsqueeze(2)] = 0
+
+        sim = sim / torch.sum(sim, dim=2).unsqueeze(2)  # B, L, n_classes
         out['sim'] = sim
 
-        # Reshape parameters to (1, 1, num_classes, C)
-        prompts = torch.cat([param for param in self.prompt_pool], dim=0).unsqueeze(0).unsqueeze(0)
-        # Element-wise multiplication of distances with parameters
-        weighted_prompts = sim.unsqueeze(-1) * prompts
-        # Sum along the num_classes dimension to get the weighted combination
-        prompt = torch.sum(weighted_prompts, dim=-2)
+        # Reshape parameters to (1, L, num_classes, C)
+        prompts = torch.cat([param for param in self.prompt_pool], dim=1).unsqueeze(0)
+        if self.prompt_mode == 'add':
+            # Element-wise multiplication of distances with parameters
+            weighted_prompts = sim.unsqueeze(-1) * prompts
+            # Sum along the num_classes dimension to get the weighted combination
+            prompt = torch.sum(weighted_prompts, dim=-2)
+            prompted_x_embed = x_embed + prompt
+        elif self.prompt_mode == 'prepend':
+            _, top_idxs = torch.topk(sim.mean(1), self.top_k, dim=1)
+            prompt = prompts.repeat(B, 1, 1, 1).transpose(1, 2)
+            prompt = torch.gather(prompt, 1, top_idxs.unsqueeze(-1).unsqueeze(-1).repeat(1, 1, prompt.shape[-2], prompt.shape[-1]))
+            prompt = prompt.view(B, self.top_k * self.prompt_len, -1)
+            prompted_x_embed = torch.cat([prompt, x_embed], dim=1)
+        else:
+            raise ValueError(f'Invalid prompt mode: {self.prompt_mode}')
+
         out['prompt'] = prompt
 
-        prompted_x_embed = x_embed + prompt
         if torch.isnan(prompted_x_embed).any():
             raise ValueError('NaN detected in prompted_x_embed')
         out['prompted_embedding'] = prompted_x_embed
@@ -612,29 +743,33 @@ class PromptPoolLLS(nn.Module):
     def reduce(self, x: torch.Tensor):
         return x
 
+    def batch_mahalanobis(self, x_embed, c):
+        if not self.patch_wise_stats:
+            x_embed = x_embed.mean(dim=1).unsqueeze(1)
 
-def batch_mahalanobis(x_embed, stats_mean, stats_inv_cov, epsilon=1e-5):
-    B, L, C = x_embed.shape
+        B, L, C = x_embed.shape
+        stats_mean = self.stats_mean[c].to(x_embed.device)
+        stats_inv_cov = self.stats_inv_cov[c].to(x_embed.device)
 
-    # Expand stats_mean and stats_cov to match the batch and patch dimensions
-    stats_mean_expanded = stats_mean.unsqueeze(0).expand(B, -1, -1).contiguous().view(B * L, C)
-    stats_inv_cov_expanded = stats_inv_cov.unsqueeze(0).expand(B, -1, -1, -1).contiguous().view(B * L, C, C)
+        # Expand stats_mean and stats_cov to match the batch and patch dimensions
+        stats_mean_expanded = stats_mean.unsqueeze(0).expand(B, -1, -1).contiguous().view(B * L, C)
+        stats_inv_cov_expanded = stats_inv_cov.unsqueeze(0).expand(B, -1, -1, -1).contiguous().view(B * L, C, C)
 
-    # Reshape x_embed to (B * L, C)
-    x_embed_reshaped = x_embed.view(B * L, C)
+        # Reshape x_embed to (B * L, C)
+        x_embed_reshaped = x_embed.view(B * L, C)
 
-    # Compute Mahalanobis distances
-    delta = x_embed_reshaped - stats_mean_expanded
-    m = torch.bmm(delta.unsqueeze(1), torch.bmm(stats_inv_cov_expanded, delta.unsqueeze(2))).squeeze(2).squeeze(1)
+        # Compute Mahalanobis distances
+        delta = x_embed_reshaped - stats_mean_expanded
+        m = torch.bmm(delta.unsqueeze(1), torch.bmm(stats_inv_cov_expanded, delta.unsqueeze(2))).squeeze(2).squeeze(1)
 
-    # Reshape and normalize distances
-    dist = torch.sqrt(m.view(B, L))
+        # Reshape and normalize distances
+        dist = torch.sqrt(m.view(B, L))
 
-    # check for NaNs
-    if torch.isnan(dist).any():
-        raise ValueError('NaN detected in batch_mahalanobis')
+        # check for NaNs
+        if torch.isnan(dist).any():
+            raise ValueError('NaN detected in batch_mahalanobis')
 
-    return dist
+        return dist
 
 
 def compute_patch_mean_and_covariance(input_tensor):

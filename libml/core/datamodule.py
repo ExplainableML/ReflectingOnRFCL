@@ -116,12 +116,17 @@ class DataModule(DataModuleABC):
         self,
         mock_test: bool = False,
         with_memory: bool = True,
+        only_memory: bool = False,
     ) -> DataLoader:
         if not isinstance(self.scenario_train, ClassIncremental):
             raise NotImplementedError
+        assert not (only_memory and with_memory), "only_memory and with_memory are mutually exclusive"
 
         dataset = self.scenario_train[self.current_task]
-        if with_memory and self.memory is not None and self.current_task > 0 and self.cfg.memory.algo_name != "gdumb":
+        if only_memory and self.memory is not None:
+            dataset = self.memory.to_dataset(self.scenario_train, self.current_task)
+        elif with_memory and self.memory is not None and self.current_task > 0 \
+                and self.cfg.memory.algo_name not in ["gdumb", "pdumb"]:
             dataset = deepcopy(dataset)
             memset_args = (self.scenario_train, self.current_task)
             dataset.concat(self.memory.to_dataset(*memset_args))

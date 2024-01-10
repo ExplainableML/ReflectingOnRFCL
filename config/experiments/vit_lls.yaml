@@ -28,15 +28,20 @@ module:
       - norm
       - pos_embed
     backbone_kwargs:
-      prompt_init: zero
+      prompt_init: zero_mean
+      prompt_mode: add
+      prompt_len: 1
       proj_dim: 64
       num_increment_classes: ${data.num_increment_classes}
-      lls_layer: 1
+      lls_layer: 3
       embedding_key: lls
       lls_use_stats: True
-      lls_temp: 1e3
+      lls_temp: 10
       lls_proj: linear
       lls_freeze: True
+      lls_topk: all
+      lls_patchwise_prompt: False
+      lls_patchwise_stats: True
     query: None
     adapt_query: False
     query_kwargs:

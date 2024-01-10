@@ -1,0 +1,37 @@
+# @package _global_
+
+defaults:
+  - vit_lls
+  - _self_
+
+wandb:
+  notes: "LLS with prepended prompts"
+
+experiment: "ex04_14"
+
+module:
+  debug: False
+  model:
+    backbone_kwargs:
+      embedding_key: oracle
+      lls_freeze: True
+      lls_patchwise_stats: False
+      prompt_mode: prepend
+      prompt_len: 25
+      lls_topk: 1
+      prompt_init: uniform
+
+data:
+  num_increment_classes: 10
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      module.model.backbone_kwargs.embedding_key: oracle,lls,masked_oracle,masked_lls
+
+
+
+
+

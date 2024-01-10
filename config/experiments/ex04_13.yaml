@@ -1,0 +1,33 @@
+# @package _global_
+
+defaults:
+  - vit_lls
+  - _self_
+
+wandb:
+  notes: "LLS with masked oracle sims"
+
+experiment: "ex04_13"
+
+module:
+  debug: False
+  model:
+    backbone_kwargs:
+      embedding_key: masked_lls
+      lls_freeze: True
+      lls_patchwise_stats: False
+
+data:
+  num_increment_classes: 10
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      module.model.backbone_kwargs.lls_topk: all,1,2,5,10
+
+
+
+
+

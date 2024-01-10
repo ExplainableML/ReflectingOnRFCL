@@ -1,0 +1,32 @@
+# @package _global_
+
+defaults:
+  - vit_l2p
+  - _self_
+
+wandb:
+  notes: "L2P without freezing with memory"
+
+experiment: "ex05_10"
+
+module:
+  debug: False
+  num_freeze_epochs: 0
+
+data:
+  num_increment_classes: 10
+  memory:
+    algo_name: random
+    max_size: 5000
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      data.memory.max_size: 5000
+
+
+
+
+

@@ -10,8 +10,8 @@ wandb:
 experiment: "ex04_01"
 
 module:
-  debug: False
+  debug: True
   num_freeze_epochs: 0
 
-accelerator: gpu
+accelerator: cpu
 

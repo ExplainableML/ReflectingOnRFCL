@@ -24,11 +24,13 @@ clip_grad_norm: 0.0
 clip_grad_value: 0.0
 accumulate_grad: 1
 eval_every_n_epoch: 1
-log_every_n_step: 10
+log_every_n_step: 20
 summary_depth: 5
 num_emas: 1
 ema_decay: 0.9999
 num_freeze_epochs: 3
+freeze_first_task: False
 eval_only_emas: false
 debug: False
 schedule_unit: none
+adapt_tasks: all

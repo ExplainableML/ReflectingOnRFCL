@@ -1,0 +1,33 @@
+# @package _global_
+
+defaults:
+  - vit_l2p
+  - _self_
+
+wandb:
+  notes: "L2P with fine-tuned query and memory"
+
+experiment: "ex05_07"
+
+module:
+  debug: False
+  model:
+    query: ViT-B_16_ft
+    adapt_query: False
+  num_epochs: 5
+
+data:
+  num_increment_classes: 10
+  memory:
+    algo_name: random
+    max_size: 50000
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      data.memory.max_size: 10000,50000
+
+
+

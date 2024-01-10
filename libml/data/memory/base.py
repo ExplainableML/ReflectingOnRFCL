@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torchvision
 import torch.nn as nn
+import torch.nn.functional as F
 from absl import logging
 from continuum.scenarios.base import _BaseScenario as Scenario
 from torch.utils.data.dataloader import DataLoader
@@ -51,12 +52,18 @@ class Memory:
         cls_features, cls_indices = defaultdict(list), defaultdict(list)
         offset, device = 0, next(model.parameters()).device
         for _, batch in enumerate(dataloader):
+            if hasattr(model.backbone, "prompt"):
+                model.backbone.prompt.current_labels = batch[1]
             feature, target = model(batch[0].to(device)), batch[1]
+            if isinstance(feature, dict):
+                feature = feature["logits"]
             indices = torch.arange(target.shape[0]) + offset
             for t in target.unique().tolist():
                 selected = target == t
                 cls_features[t].append(feature[selected])
                 cls_indices[t].append(indices[selected])
+            offset += target.shape[0]
+
         cls_features = {k: torch.cat(v) for k, v in cls_features.items()}
         cls_indices = {k: torch.cat(v) for k, v in cls_indices.items()}
 
@@ -69,7 +76,6 @@ class Memory:
                 self.delete(item, num_samples_per_class)[0]
                 for item in container
             ]
-
         container = container + [[] for _ in range(n_new)]
         for t in sorted(cls_features.keys()):
             features = cls_features[t]
@@ -77,7 +83,6 @@ class Memory:
                 features = F.normalize(features, dim=1)
             selected = self.select(features, num_samples_per_class)
             container[t] = cls_indices[t][selected].tolist()
-            logging.info(f"Selected {len(selected)} samples for class {t}")
 
         if not dry_run:
             self.container = container
@@ -94,6 +99,11 @@ class Memory:
             indices = sum(container[:n_classes], [])
             container = container[n_classes:]
             dataset.add_samples(*scenario[t].get_raw_samples(indices))
+            logging.info(f"Added {len(indices)} samples for task {t}")
+        targets = dataset._y
+        class_counts = np.bincount(targets)
+        logging.info(f"Class counts: {class_counts}")
+        logging.info(f"Total number of samples: {sum(class_counts)}")
         return dataset
 
 
@@ -241,6 +251,18 @@ class SampleMemory:
         return DataLoader(
             TensorDataset(*self.get_data(transform, return_index=return_index)),
             batch_size=batch_size, shuffle=shuffle)
+
+    def to_dataset(self, scenario: Scenario, current_task: int):
+        dataset = deepcopy(scenario[0])
+        dataset._x = dataset._x[:0]
+        dataset._y = dataset._y[:0]
+        dataset._t = dataset._t[:0]
+        container = self.container[:]
+        for t, n_classes in enumerate(scenario.increments[:current_task]):
+            indices = sum(container[:n_classes], [])
+            container = container[n_classes:]
+            dataset.add_samples(*scenario[t].get_raw_samples(indices))
+        return dataset
 
     def is_empty(self) -> bool:
         """

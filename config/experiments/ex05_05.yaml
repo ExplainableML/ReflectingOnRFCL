@@ -1,0 +1,40 @@
+# @package _global_
+
+defaults:
+  - vit_lora_pool
+  - _self_
+
+wandb:
+  notes: "Sanity check of vanilla baseline with random memory"
+
+experiment: "ex05_05"
+
+module:
+  debug: False
+  adapt_blocks: []
+  pet_cls: None
+  pet_kwargs:
+    pull_constraint: False
+  num_freeze_epochs: 0
+  num_epochs: 5
+  log_every_n_step: 10
+
+data:
+  num_increment_classes: 10
+  memory:
+    algo_name: random
+    max_size: 100000
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      data.memory.max_size: 10000,50000
+
+
+
+
+
+
+

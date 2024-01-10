@@ -20,6 +20,7 @@ from torch.optim.lr_scheduler import _LRScheduler as LRScheduler
 from torch.utils.data import DataLoader
 from torchinfo import summary
 from torchmetrics import Accuracy
+from collections import Counter
 
 from ..model import Model, ModelConf
 from ..optim import (
@@ -95,26 +96,30 @@ class Module(ModuleABC):
 
     def setup_model(self):
         if self.model is None:
+            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_kwargs.embed_key == "cls":
+                if self.cfg.model.backbone_kwargs.prompt_pool != 'flex' and self.cfg.model.backbone_kwargs.prompt_pool:
+                    if not self.cfg.model.query.endswith('ft'):
+                        self.query_function = Model(self.cfg.model, query=True)
+                    else:
+                        self.query_function = Model(self.cfg.model, query=True)
+                        #self.query_function = timm.create_model('vit_base_patch16_224', pretrained=True, num_classes=100)
+                        self.query_function.backbone.head = torch.nn.Linear(768, 100)
+                        if self.cfg.model.query.endswith('ft'):
+                            fine_tune_checkpoint = torch.load('data/cifar100/cifar100_finetune.pt', map_location=torch.device('cpu'))
+                            fine_tune_checkpoint = {k.replace('module.', 'backbone.'): v for k, v in fine_tune_checkpoint.items()}
+                            self.query_function.load_state_dict(fine_tune_checkpoint)
+                            logging.info(f"==> load fine tuned query function")
+                    self.query_function.to(self.device).eval()
+                    logging.info(f"==> query overview:\n{self.model}")
             self.model = Model(self.cfg.model)
             # if self.cfg.pet_cls.startswith('LAE'):
             for task_id in range(self.current_task):
                 self.model.head.append(self.datamodule.num_classes_of(task_id))
-            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_kwargs.embed_key == "cls":
-                if not self.cfg.model.query.endswith('ft'):
-                    self.query_function = Model(self.cfg.model, query=True)
-                else:
-                    self.query_function = timm.create_model('vit_base_patch16_224_in21k', pretrained=True, num_classes=100)
-                    self.query_function.head = torch.nn.Linear(768, 100)
-                    if self.cfg.model.query.endswith('ft'):
-                        fine_tune_checkpoint = torch.load('data/cifar100/cifar100_finetune.pt', map_location=torch.device('cpu'))
-                        fine_tune_checkpoint = {k.replace('module.', ''): v for k, v in fine_tune_checkpoint.items()}
-                        self.query_function.load_state_dict(fine_tune_checkpoint)
-                        logging.info(f"==> load fine tuned query function")
-                self.query_function.to(self.device).eval()
-                logging.info(f"==> query overview:\n{self.model}")
 
         if self.cfg.pet_cls == 'LLS':
             self.model.backbone.setup_task()
+        if self.cfg.pet_cls == "L2P" and self.cfg.model.backbone_kwargs.prompt_pool == 'flex':
+            self.model.backbone.prompt.add_prompt()
 
         # if self.cfg.pet_cls.startswith('LAE'):
         self.model.head.append(self.datamodule.num_new_classes)
@@ -169,7 +174,10 @@ class Module(ModuleABC):
         if mode == "eval":
             return self.evaluate()
         elif mode == "memtrain":
-            loader = self.datamodule.memory.get_data_loader(self.datamodule.cfg.dataloader.batch_size)
+            if self.cfg.pet_cls == "GDumb":
+                loader = self.datamodule.memory.get_data_loader(self.datamodule.cfg.dataloader.batch_size)
+            else:
+                loader = self.trainer.setup_dataloaders(self.datamodule.train_dataloader(with_memory=False, only_memory=True))
         else:
             loader = self.trainer.setup_dataloaders(self.train_loader)
         num_batches = len(loader)
@@ -204,11 +212,10 @@ class Module(ModuleABC):
                 logging.info(f"==> finalize stats")
                 self.model.backbone.finalize_stats()
 
-        logging.info(f"==> start training")
         self.train()
         num_epochs = self.cfg.num_epochs
-        for self.current_epoch in range(self.current_epoch, num_epochs):
-            if not (self.cfg.pet_cls == "GDumb" and self.datamodule.memory.buffer_size < 100000) or mode == "memtrain":
+        if not (self.cfg.pet_cls == "GDumb" or self.datamodule.cfg.memory.algo_name == "pdumb") or mode == "memtrain":
+            for self.current_epoch in range(self.current_epoch, num_epochs):
                 self.pre_train_epoch()
                 self.train_epoch(loader, num_batches)
                 if self.cfg.schedule_unit == "epoch":
@@ -221,8 +228,8 @@ class Module(ModuleABC):
                     # self.trainer.save_checkpoint()
                 self.post_train_epoch()
 
-        if self.global_rank == 0 and self.datamodule.memory is not None and mode != "memtrain" and self.datamodule.memory.buffer_size < 100000:
-            if self.cfg.pet_cls == "GDumb":
+        if self.global_rank == 0 and self.datamodule.memory is not None and mode != "memtrain":
+            if self.cfg.pet_cls == "GDumb" or 'mem' in self.cfg.pet_cls:
                 self.datamodule.memory.update(loader)
             else:
                 model = self.model.clone(freeze=True).eval()
@@ -297,11 +304,14 @@ class Module(ModuleABC):
             self.global_step += 1
             self.post_train_step()
 
-            if self.cfg.debug and batch_idx > 10:
+            if self.cfg.debug and batch_idx > 1:
                 break
 
     def pre_eval_epoch(self):
         self.model.eval()
+
+        if self.cfg.pet_cls == "L2P" and self.cfg.model.backbone_kwargs.prompt_pool == 'flex':
+            self.model.backbone.prompt.mode_train = False
 
         if self.cfg.pet_cls.startswith('Pool'):
             for pet in self.pets:
@@ -435,9 +445,26 @@ class Module(ModuleABC):
 
         if self.cfg.pet_cls == 'LLS':
             labels = result[-1] # (B)
-            dist = result[-2] # (B, L, num_classes)
+            prompts = result[-2] # (L, num_classes, prompt_dim)
+            sim = result[-3] # (B, L, num_classes)
 
-            lls_stats = calculate_lls_stats(dist, labels)
+            lls_stats = calculate_lls_stats(sim, labels)
+
+            unique_labels = torch.unique(labels).tolist()
+            coarse_mapping = get_cifar100_mapping()
+            coarse_proto_sim = torch.zeros(20)
+            for c in range(20):
+                idxs = []
+                for k, v in coarse_mapping.items():
+                    if v == c and k in unique_labels:
+                        idxs.append(k)
+                if len(idxs) > 0:
+                    coarse_proto_prompt = prompts[:, torch.tensor(idxs), :].mean(dim=1).unsqueeze(1)
+                    coarse_proto_sim[c] = torch.cosine_similarity(prompts, coarse_proto_prompt, dim=2).mean()
+
+            prompt_stats['Coarse Prompt Similarity'] = coarse_proto_sim.mean().item()
+            prompt_stats['Global Prompt Similarity'] = torch.cosine_similarity(prompts, prompts.mean(dim=1).unsqueeze(1), dim=2).mean().item()
+
         else:
             lls_stats = {}
 
@@ -448,6 +475,7 @@ class Module(ModuleABC):
 
         wb_log = {
             "Global Acc": float(self.val_acc.compute() * 100),
+            "Predictions": result[0],
             **{f"Global Acc T{t + 1}": float(acc.compute() * 100) for t, acc in enumerate(self.val_task_accs)},
             **{f"Local Acc T{t + 1}": float(acc.compute() * 100) for t, acc in enumerate(self.val_task_local_accs)},
             **key_dict,

@@ -1,0 +1,34 @@
+# @package _global_
+
+defaults:
+  - vit_lls
+  - _self_
+
+wandb:
+  notes: "LLS weighted prompt aggregation with memory"
+
+experiment: "ex05_08"
+
+module:
+  debug: False
+  model:
+    backbone_kwargs:
+      lls_temp: 10
+      lls_layer: 3
+      prompt_init: zero_mean
+
+data:
+  num_increment_classes: 10
+  memory:
+    algo_name: random
+    max_size: 50000
+
+accelerator: gpu
+
+hydra:
+  sweeper:
+    params:
+      data.memory.max_size: 10000,50000
+
+
+
