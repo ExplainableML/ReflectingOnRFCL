@@ -1,0 +1,23 @@
+
+current_task: 0
+dataset: cub
+root: ./data
+num_init_classes: 0
+num_increment_classes: 20
+num_classes: 200
+class_order: null
+memory:
+  algo_name: herding
+  max_size: 0
+  num_samples_per_class: 0
+  norm_feature: false
+dataloader:
+  batch_size: 64
+  batch_size_val: 0
+  num_workers: 4
+  pin_memory: true
+  drop_last: true
+eval_on: seen
+val_split_ratio: 0.0
+train_val_split_seed: 42
+bic_split_ratio: 0.0

@@ -516,7 +516,7 @@ class VisionTransformer(nn.Module):
 
         # Classifier Head
         self.fc_norm = norm_layer(embed_dim) if use_fc_norm else nn.Identity()
-        self.head = nn.Linear(self.embed_dim, num_classes) if num_classes > 0 else nn.Identity()
+        self.head = nn.Identity()
 
         if weight_init != 'skip':
             self.init_weights(weight_init)
@@ -572,6 +572,8 @@ class VisionTransformer(nn.Module):
         else:
             cls_features = None
 
+        mode_query = cls_features == 'query'
+
         x = self.patch_embed(x)
 
         if self.cls_token is not None:
@@ -582,7 +584,7 @@ class VisionTransformer(nn.Module):
         if self.grad_checkpointing and not torch.jit.is_scripting():
             x = checkpoint_seq(self.blocks, x)
         else:
-            if self.use_g_prompt or self.use_e_prompt:
+            if (self.use_g_prompt or self.use_e_prompt) and not mode_query:
                 if self.use_prompt_mask and train:
                     start = task_id * self.e_prompt.top_k
                     end = (task_id + 1) * self.e_prompt.top_k

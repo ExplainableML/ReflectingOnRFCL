@@ -1,0 +1,61 @@
+defaults:
+  - data: cifar100_order1
+  - module: module
+  - wandb: wandb
+  - _self_
+
+seed_everything: 1
+accelerator: gpu
+strategy: null
+alsologtostderr: True
+showprefixforinfo: False
+verbosity: 0
+devices: 1
+num_nodes: 1
+precision: 32
+benchmark: True
+deterministic: True
+checkpoint: False
+evaluate: False
+
+module:
+  model:
+    backbone: ViT-B_16_adam
+    freeze:
+      - blocks
+      - patch_embed
+      - cls_token
+      - norm
+      - pos_embed
+    backbone_kwargs:
+      convnet_type: pretrained_vit_b16_224_in21k_vpt
+      model_name: adam_vpt
+      vpt_type: Shallow
+      prompt_length: 5
+      init_cls: ${data.num_increment_classes}
+    head: Identity
+    head_kwargs: {}
+    adapt_query: False
+  clip_grad_norm: 1.0
+  optimizer:
+    algo: SGD
+    lr: 0.01
+    momentum: 0.9
+    weight_decay: 0.0005
+  scheduler:
+    mode: cosine
+  schedule_unit: none
+  adapt_blocks: [0]
+  pet_cls: ADAM_Prompt
+  pet_kwargs: {}
+  num_emas: 0
+  debug: False
+  num_freeze_epochs: 0
+  adapt_tasks:
+    - 0
+  num_epochs: 20
+
+data:
+  dataloader:
+    batch_size: 48
+  class_order: ${seed_everything}

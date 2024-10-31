@@ -1,0 +1,65 @@
+defaults:
+  - data: cifar100_order1
+  - module: module
+  - wandb: wandb
+  - _self_
+
+seed_everything: 1
+accelerator: gpu
+strategy: null
+alsologtostderr: True
+showprefixforinfo: False
+verbosity: 0
+devices: 1
+num_nodes: 1
+precision: 32
+benchmark: True
+deterministic: True
+checkpoint: False
+evaluate: False
+
+module:
+  model:
+    backbone: ViT-B_16_coda
+    freeze:
+      - blocks
+      - patch_embed
+      - cls_token
+      - norm
+      - pos_embed
+    backbone_kwargs:
+      pt: True
+      prompt_flag: coda
+      prompt_length: 8
+      pool_size: 10
+      num_tasks: 10
+      embedding_key: cls
+      ortho_weight: 0.0
+    query: none
+    adapt_query: False
+    query_kwargs: {}
+    query_train_kwargs:
+      num_epochs: 0
+
+  adapt_blocks: [0,1,2,3,4]
+  pet_cls: CODA
+  pet_kwargs:
+    pull_constraint: False
+    predefined_key: ''
+    shared_prompt_pool: False
+    shared_prompt_key: False
+    reinit_optimizer: True
+  summary_depth: 0
+  clip_grad_norm: 1.0
+  optimizer:
+    lr: 0.005
+    kwargs:
+      betas: [0.9, 0.999]
+  scheduler:
+    mode: cosine
+  schedule_unit: epoch
+
+data:
+  dataloader:
+    batch_size: 64
+  class_order: ${seed_everything}

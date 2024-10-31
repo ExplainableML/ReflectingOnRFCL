@@ -1,0 +1,77 @@
+defaults:
+  - data: cifar100_order1
+  - module: module
+  - wandb: wandb
+  - _self_
+
+seed_everything: 1
+accelerator: gpu
+strategy: null
+alsologtostderr: True
+showprefixforinfo: False
+verbosity: 0
+devices: 1
+num_nodes: 1
+precision: 32
+benchmark: True
+deterministic: True
+checkpoint: False
+evaluate: False
+
+module:
+  model:
+    backbone: ViT-B_16_l2p
+    freeze:
+      - blocks
+      - patch_embed
+      - cls_token
+      - norm
+      - pos_embed
+    backbone_kwargs:
+      prompt_pool: False
+      pool_size: 0
+      prompt_length: 1
+      top_k: 0
+      prompt_init: uniform
+      prompt_key: True
+      prompt_key_init: uniform
+      use_prompt_mask: False
+      embedding_key: cls
+      batchwise_prompt: False
+      add_query: False
+      num_classes: 0
+      head_type: token
+    query: ViT-B_16_l2p
+    adapt_query: False
+    query_kwargs:
+      prompt_pool: False
+      pool_size: 0
+      prompt_length: 0
+      head_type: token
+    query_train_kwargs:
+      num_epochs: 0
+  regularization: si
+  reg_lambda: 0.01
+  adapt_blocks: [0]
+  pet_cls: L2P
+  pet_kwargs:
+    pull_constraint: False
+    pull_constraint_coeff: 0.0
+    predefined_key: ''
+    shared_prompt_pool: False
+    shared_prompt_key: False
+    reinit_optimizer: True
+  summary_depth: 0
+  clip_grad_norm: 1.0
+  debug: False
+  adapt_tasks: all
+  freeze_first_task: False
+  num_epochs: 5
+  num_freeze_epochs: 0
+  optimizer:
+    lr: [ 0.00025, 0.025 ]
+
+data:
+  class_order: ${seed_everything}
+  dataloader:
+      batch_size: 64

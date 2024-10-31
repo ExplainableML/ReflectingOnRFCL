@@ -27,3 +27,6 @@ module:
     down_sample: 5
     mode: parallel
     scale: null
+
+data:
+  class_order: ${seed_everything}

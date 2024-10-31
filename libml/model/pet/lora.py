@@ -306,8 +306,8 @@ class KVLoRAPool(nn.Module):
         sim = batched_key_norm * input_key_norm  # B, top_k, C
         self.reduce_sim += torch.sum(sim) / b  # Scalar
 
-        if self.log_key_stats:
-            self.update_key_stats(idxs)
+        #if self.log_key_stats:
+        #    self.update_key_stats(idxs)
         return output
 
     def update_key_stats(self, idxs, k=0):

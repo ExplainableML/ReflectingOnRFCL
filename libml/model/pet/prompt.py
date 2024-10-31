@@ -7,6 +7,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.spatial.distance import mahalanobis
+import torch
+import torch.nn as nn
+import copy
 
 from ..misc.scaler import Scaler
 
@@ -16,7 +19,7 @@ class Prompt(nn.Module):
         self,
         length: int = 5,
         dim: int = 512,
-        position: int = 1,
+        position: int = 0,
         reducible: bool = False,
         scale: Optional[float] = 1.0,
     ):
@@ -101,15 +104,24 @@ class PromptGenerator(nn.Module):
 
 
 class PromptL2P(nn.Module):
-    def __init__(self, length=5, embed_dim=768, prompt_init='uniform', prompt_pos='start'):
+    def __init__(self, length=5, embed_dim=768, prompt_init='uniform', prompt_pos='start', prompt_noise=0,
+                 load_prompt=False, patch_prompt=False):
         super().__init__()
 
         self.length = length
         self.embed_dim = embed_dim
         self.prompt_init = prompt_init
         self.prompt_position = prompt_pos
+        self.prompt_noise = prompt_noise
+        self.patch_prompt = patch_prompt
 
-        prompt_shape = (length, embed_dim)
+        if patch_prompt:
+            assert length == 1
+            prompt_shape = (3, 16, 16)
+        elif length >= 1:
+            prompt_shape = (length, embed_dim)
+        else:
+            prompt_shape = (1, int(embed_dim*length))
         if prompt_init == 'zero':
             self.prompt = nn.Parameter(torch.zeros(prompt_shape))
         if prompt_init == 'normal':
@@ -119,16 +131,50 @@ class PromptL2P(nn.Module):
             self.prompt = nn.Parameter(torch.randn(prompt_shape))
             nn.init.uniform_(self.prompt, -1, 1)
 
+        if length < 1:
+            self.prompt_pad = nn.Parameter(torch.zeros((1, embed_dim-int(embed_dim*length))))
+            nn.init.uniform_(self.prompt_pad, -1, 1)
+            self.prompt_pad.requires_grad = False
+            self.prompt_proj = None
+            #self.prompt_proj = nn.Linear(int(embed_dim*length), embed_dim)
+            #for param in self.prompt_proj.parameters():
+            #    param.requires_grad = False
+        else:
+            self.prompt_proj = None
+            self.prompt_pad = None
+
+        if load_prompt:
+            assert length == 1
+            self.avg_patches = torch.load(f'./data/cifar100/cifar_10task_patch_embs.pth')
+
     def l2_normalize(self, x, dim=None, epsilon=1e-12):
         """Normalizes a given vector or matrix."""
         square_sum = torch.sum(x ** 2, dim=dim, keepdim=True)
         x_inv_norm = torch.rsqrt(torch.maximum(square_sum, torch.tensor(epsilon, device=x.device)))
         return x * x_inv_norm
 
-    def forward(self, x_embed, prompt_mask=None, cls_features=None):
+    def forward(self, x_embed, prompt_mask=None, cls_features=None, patch_emb=None):
         out = dict()
 
-        batched_prompt = self.prompt.unsqueeze(0).expand(x_embed.shape[0], -1, -1)
+        if self.patch_prompt:
+            assert patch_emb is not None
+            prompt_patch = self.prompt.unsqueeze(0)
+            prompt = patch_emb.proj(prompt_patch)
+            prompt = prompt.flatten(2).transpose(1, 2)
+            residual = prompt_patch.view(prompt.shape)
+            prompt = prompt + residual
+            batched_prompt = prompt.expand(x_embed.shape[0], -1, -1)
+        elif self.prompt_proj is not None:
+            prompt = self.prompt_proj(self.prompt)
+        elif self.prompt_pad is not None:
+            prompt = torch.cat([self.prompt, self.prompt_pad], dim=1)
+        else:
+            prompt = self.prompt
+        if not self.patch_prompt:
+            batched_prompt = prompt.unsqueeze(0).expand(x_embed.shape[0], -1, -1)
+        if self.prompt_noise > 0 and self.prompt.requires_grad:
+            noise = torch.randn_like(batched_prompt) * self.prompt_noise
+            batched_prompt = batched_prompt + noise
 
         # The input with the prompt concatenated to the front. [B, prompt+token, C]
         out['total_prompt_len'] = batched_prompt.shape[1]
@@ -148,8 +194,59 @@ class PromptL2P(nn.Module):
         return x
 
 
+class PromptEMA(PromptL2P):
+    def __init__(self, length=5, embed_dim=768, prompt_init='uniform', prompt_pos='start', prompt_noise=0,
+                 load_prompt=False, patch_prompt=False, ema_decay=0.99):
+        super().__init__(length, embed_dim, prompt_init, prompt_pos, prompt_noise,
+                 load_prompt, patch_prompt)
+        self.mode_train = True
+        self.ema_decay = ema_decay
+        self.ema_prompt = self.prompt.clone().detach()
+
+    def interpolate(self):
+        self.ema_prompt = self.ema_decay * self.ema_prompt.to(self.prompt.device) + (1 - self.ema_decay) * self.prompt
+
+    def forward(self, x_embed, prompt_mask=None, cls_features=None, patch_emb=None):
+        out = dict()
+
+        if self.patch_prompt:
+            assert patch_emb is not None
+            prompt_patch = self.prompt.unsqueeze(0) if self.mode_train else self.ema_prompt.unsqueeze(0)
+            prompt = patch_emb.proj(prompt_patch)
+            prompt = prompt.flatten(2).transpose(1, 2)
+            residual = prompt_patch.view(prompt.shape)
+            prompt = prompt + residual
+            batched_prompt = prompt.expand(x_embed.shape[0], -1, -1)
+        elif self.prompt_proj is not None:
+            prompt = self.prompt_proj(self.prompt) if self.mode_train else self.prompt_proj(self.ema_prompt)
+        elif self.prompt_pad is not None:
+            prompt = torch.cat([self.prompt, self.prompt_pad], dim=1) if self.mode_train else torch.cat([self.ema_prompt, self.prompt_pad], dim=1)
+        else:
+            prompt = self.prompt if self.mode_train else self.ema_prompt
+        if not self.patch_prompt:
+            batched_prompt = prompt.unsqueeze(0).expand(x_embed.shape[0], -1, -1)
+        if self.prompt_noise > 0 and self.prompt.requires_grad:
+            noise = torch.randn_like(batched_prompt) * self.prompt_noise
+            batched_prompt = batched_prompt + noise
+
+        # The input with the prompt concatenated to the front. [B, prompt+token, C]
+        out['total_prompt_len'] = batched_prompt.shape[1]
+        if self.prompt_position == 'start':
+            out['prompted_embedding'] = torch.cat([batched_prompt, x_embed], dim=1)
+        elif self.prompt_position == 'end':
+            out['prompted_embedding'] = torch.cat([x_embed, batched_prompt], dim=1)
+        elif self.prompt_position == 'add':
+            assert self.length == 1
+            out['prompted_embedding'] = x_embed + self.prompt.squeeze(0) if self.mode_train else x_embed + self.ema_prompt.squeeze(0)
+        else:
+            raise NotImplementedError
+
+        return out
+
+
 class PromptFlex(nn.Module):
-    def __init__(self, length=5, embed_dim=768, prompt_init='uniform', prompt_pos='start', prompt_agg='avg'):
+    def __init__(self, length=5, embed_dim=768, prompt_init='uniform', prompt_pos='start', prompt_agg='avg',
+                 freeze_old=False, prompt_noise=0):
         super().__init__()
 
         self.length = length
@@ -158,7 +255,10 @@ class PromptFlex(nn.Module):
         self.prompt_position = prompt_pos
         self.prompt_agg = prompt_agg
         self.mode_train = True
+        self.freeze_old = freeze_old
+        self.prompt_noise = prompt_noise
         self.alpha = 0.1  # decay for exp avg aggregation
+        self.current_labels = None
 
         self.prompt = nn.ParameterList()
         if prompt_agg == 'stack':
@@ -188,8 +288,14 @@ class PromptFlex(nn.Module):
         if self.mode_train:
             if self.prompt_agg == 'stack':
                 assert self.base_prompt is not None
-                prompt = self.base_prompt
+                prompt = self.base_prompt.clone()
                 prompt[len(self.prompt) - 1, :] = self.prompt[-1][len(self.prompt) - 1, :]
+            elif self.prompt_agg == 'concat':
+                if self.freeze_old and len(self.prompt) > 1:
+                    task_prompts = [p.detach() if i < len(self.prompt) - 1 else p for i, p in enumerate(self.prompt)]
+                else:
+                    task_prompts = [p for p in self.prompt]
+                prompt = torch.cat(task_prompts, dim=0)
             else:
                 prompt = self.prompt[-1]
         else:
@@ -204,19 +310,31 @@ class PromptFlex(nn.Module):
                     weights = weights[:-1]
                 elif self.prompt_agg.endswith('exp'):
                     weights = [math.exp(-self.alpha * i) for i in range(1, num_tasks + 1)]
-                    weights = weights / sum(weights)
+                    weights = [w / sum(weights) for w in weights]
                 else:
                     raise NotImplementedError
-                task_prompts = [self.prompt[i] * weights[i] for i in range(num_tasks)]
+                task_prompts = [self.prompt[i] * weights[i] for i in range(len(self.prompt))]
                 prompt = torch.stack(task_prompts).sum(dim=0)
             elif self.prompt_agg == 'stack':
-                prompt = self.base_prompt
+                prompt = self.base_prompt.clone()
                 for i in range(len(self.prompt)):
                     prompt[i, :] = self.prompt[i][i, :]
+            elif self.prompt_agg == 'concat':
+                task_prompts = [p for p in self.prompt]
+                prompt = torch.cat(task_prompts, dim=0)
+            elif self.prompt_agg == 'oracle':
+                task_prompts = torch.stack([p for p in self.prompt])
+                tasks = self.current_labels // 10
+                prompt = task_prompts[tasks]
             else:
                 raise NotImplementedError
-
-        batched_prompt = prompt.unsqueeze(0).expand(x_embed.shape[0], -1, -1)
+        if len(prompt.shape) == 3:
+            batched_prompt = prompt
+        else:
+            batched_prompt = prompt.unsqueeze(0).expand(x_embed.shape[0], -1, -1).to(x_embed.device)
+        if self.prompt_noise > 0 and self.prompt[-1].requires_grad:
+            noise = torch.randn_like(batched_prompt) * self.prompt_noise
+            batched_prompt = batched_prompt + noise
 
         # The input with the prompt concatenated to the front. [B, prompt+token, C]
         out['total_prompt_len'] = batched_prompt.shape[1]
@@ -277,6 +395,20 @@ class PromptPool(nn.Module):
         square_sum = torch.sum(x ** 2, dim=dim, keepdim=True)
         x_inv_norm = torch.rsqrt(torch.maximum(square_sum, torch.tensor(epsilon, device=x.device)))
         return x * x_inv_norm
+
+    def prune(self, pct, mode='random'):
+        if self.pool_size is not None:
+            num_to_keep = int(self.pool_size * (1-pct))
+            if mode == 'random':
+                if num_to_keep > 0:
+                    idx = torch.randperm(self.pool_size)[:num_to_keep]
+                    print(f'Pruning {self.pool_size - num_to_keep} prompts')
+                    print(f'Keeping prompts {idx}')
+                    self.prompt = nn.Parameter(self.prompt[idx])
+                    self.prompt_key = nn.Parameter(self.prompt_key[idx])
+                    self.pool_size = num_to_keep
+            else:
+                raise NotImplementedError
 
     def forward(self, x_embed, prompt_mask=None, cls_features=None):
         out = dict()
@@ -456,6 +588,8 @@ class EPrompt(nn.Module):
                     x_embed_mean = torch.max(x_embed, dim=1)[0]  # B, C
                 else:
                     x_embed_mean = cls_features
+            elif self.embedding_key in ['fixed', 'random', 'oracle']:
+                x_embed_mean = torch.zeros_like(cls_features)
             else:
                 raise NotImplementedError("Not supported way of calculating embedding keys!")
 
@@ -467,6 +601,8 @@ class EPrompt(nn.Module):
 
             (similarity_top_k, idx) = torch.topk(similarity, k=self.top_k, dim=1)  # B, top_k
             out['similarity'] = similarity
+            if self.embedding_key == 'random':
+                idx = torch.randint(self.pool_size, (x_embed.shape[0], self.top_k), device=idx.device)
 
             if self.batchwise_prompt:
                 prompt_id, id_counts = torch.unique(idx, return_counts=True, sorted=True)
@@ -805,3 +941,369 @@ def get_cifar100_groups(group_size=2):
             68: 32, 69: 34, 70: 39, 71: 37, 72: 35, 73: 39, 74: 35, 75: 38, 76: 37, 77: 36, 78: 38, 79: 36, 80: 41,
             81: 43, 82: 44, 83: 44, 84: 42, 85: 40, 86: 43, 87: 42, 88: 41, 89: 40, 90: 46, 91: 48, 92: 49, 93: 45,
             94: 49, 95: 45, 96: 46, 97: 47, 98: 47, 99: 48}
+
+
+class CodaPrompt(nn.Module):
+    def __init__(self, emb_d, n_tasks, prompt_len, pool_size, ortho_weight, key_dim=768):
+        super().__init__()
+        self.task_count = 0
+        self.emb_d = emb_d
+        self.key_d = key_dim
+        self.n_tasks = n_tasks
+        self._init_smart(emb_d, (prompt_len, pool_size, ortho_weight))
+
+        # e prompt init
+        for e in self.e_layers:
+            # for model saving/loading simplicity, we init the full paramaters here
+            # however, please note that we reinit the new components at each task
+            # in the "spirit of continual learning", as we don't know how many tasks
+            # we will encounter at the start of the task sequence
+            #
+            # in the original paper, we used ortho init at the start - this modification is more
+            # fair in the spirit of continual learning and has little affect on performance
+            e_l = self.e_p_length
+            p = tensor_prompt(self.e_pool_size, e_l, emb_d)
+            k = tensor_prompt(self.e_pool_size, self.key_d)
+            a = tensor_prompt(self.e_pool_size, self.key_d)
+            p = self.gram_schmidt(p)
+            k = self.gram_schmidt(k)
+            a = self.gram_schmidt(a)
+            setattr(self, f'e_p_{e}', p)
+            setattr(self, f'e_k_{e}', k)
+            setattr(self, f'e_a_{e}', a)
+
+    def _init_smart(self, emb_d, prompt_param):
+
+        # prompt basic param
+        self.e_pool_size = int(prompt_param[0])
+        self.e_p_length = int(prompt_param[1])
+        self.e_layers = [0, 1, 2, 3, 4]
+
+        # strenth of ortho penalty
+        self.ortho_mu = prompt_param[2]
+
+    def process_task_count(self):
+        self.task_count += 1
+
+        # in the spirit of continual learning, we will reinit the new components
+        # for the new task with Gram Schmidt
+        #
+        # in the original paper, we used ortho init at the start - this modification is more
+        # fair in the spirit of continual learning and has little affect on performance
+        #
+        # code for this function is modified from:
+        # https://github.com/legendongary/pytorch-gram-schmidt/blob/master/gram_schmidt.py
+        for e in self.e_layers:
+            K = getattr(self, f'e_k_{e}')
+            A = getattr(self, f'e_a_{e}')
+            P = getattr(self, f'e_p_{e}')
+            k = self.gram_schmidt(K)
+            a = self.gram_schmidt(A)
+            p = self.gram_schmidt(P)
+            setattr(self, f'e_p_{e}', p)
+            setattr(self, f'e_k_{e}', k)
+            setattr(self, f'e_a_{e}', a)
+
+    # code for this function is modified from:
+    # https://github.com/legendongary/pytorch-gram-schmidt/blob/master/gram_schmidt.py
+    def gram_schmidt(self, vv):
+
+        def projection(u, v):
+            denominator = (u * u).sum()
+
+            if denominator < 1e-8:
+                return None
+            else:
+                return (v * u).sum() / denominator * u
+
+        # check if the tensor is 3D and flatten the last two dimensions if necessary
+        is_3d = len(vv.shape) == 3
+        if is_3d:
+            shape_2d = copy.deepcopy(vv.shape)
+            vv = vv.view(vv.shape[0], -1)
+
+        # swap rows and columns
+        vv = vv.T
+
+        # process matrix size
+        nk = vv.size(1)
+        uu = torch.zeros_like(vv, device=vv.device)
+
+        # get starting point
+        pt = int(self.e_pool_size / (self.n_tasks))
+        s = int(self.task_count * pt)
+        f = int((self.task_count + 1) * pt)
+        if s > 0:
+            uu[:, 0:s] = vv[:, 0:s].clone()
+        for k in range(s, f):
+            redo = True
+            while redo:
+                redo = False
+                vk = torch.randn_like(vv[:, k]).to(vv.device)
+                uk = 0
+                for j in range(0, k):
+                    if not redo:
+                        uj = uu[:, j].clone()
+                        proj = projection(uj, vk)
+                        if proj is None:
+                            redo = True
+                            print('restarting!!!')
+                        else:
+                            uk = uk + proj
+                if not redo: uu[:, k] = vk - uk
+        for k in range(s, f):
+            uk = uu[:, k].clone()
+            uu[:, k] = uk / (uk.norm())
+
+        # undo swapping of rows and columns
+        uu = uu.T
+
+        # return from 2D
+        if is_3d:
+            uu = uu.view(shape_2d)
+
+        return torch.nn.Parameter(uu)
+
+    def forward(self, x_querry, l, x_block, train=False, task_id=None):
+
+        # e prompts
+        e_valid = False
+        if l in self.e_layers:
+            e_valid = True
+            B, C = x_querry.shape
+
+            K = getattr(self, f'e_k_{l}')
+            A = getattr(self, f'e_a_{l}')
+            p = getattr(self, f'e_p_{l}')
+            pt = int(self.e_pool_size / (self.n_tasks))
+            s = int(self.task_count * pt)
+            f = int((self.task_count + 1) * pt)
+
+            # freeze/control past tasks
+            if train:
+                if self.task_count > 0:
+                    K = torch.cat((K[:s].detach().clone(), K[s:f]), dim=0)
+                    A = torch.cat((A[:s].detach().clone(), A[s:f]), dim=0)
+                    p = torch.cat((p[:s].detach().clone(), p[s:f]), dim=0)
+                else:
+                    K = K[s:f]
+                    A = A[s:f]
+                    p = p[s:f]
+            else:
+                K = K[0:f]
+                A = A[0:f]
+                p = p[0:f]
+
+            # with attention and cosine sim
+            # (b x 1 x d) * soft([1 x k x d]) = (b x k x d) -> attention = k x d
+            a_querry = torch.einsum('bd,kd->bkd', x_querry, A)
+            # # (b x k x d) - [1 x k x d] = (b x k) -> key = k x d
+            n_K = nn.functional.normalize(K, dim=1)
+            q = nn.functional.normalize(a_querry, dim=2)
+            aq_k = torch.einsum('bkd,kd->bk', q, n_K)
+            # (b x 1 x k x 1) * [1 x plen x k x d] = (b x plen x d) -> prompt = plen x k x d
+            P_ = torch.einsum('bk,kld->bld', aq_k, p)
+
+            # select prompts
+            i = int(self.e_p_length / 2)
+            Ek = P_[:, :i, :]
+            Ev = P_[:, i:, :]
+
+            # ortho penalty
+            if train and self.ortho_mu > 0:
+                loss = ortho_penalty(K) * self.ortho_mu
+                loss += ortho_penalty(A) * self.ortho_mu
+                loss += ortho_penalty(p.view(p.shape[0], -1)) * self.ortho_mu
+            else:
+                loss = 0
+        else:
+            loss = 0
+
+        # combine prompts for prefix tuning
+        if e_valid:
+            p_return = [Ek, Ev]
+        else:
+            p_return = None
+
+        return p_return, loss, x_block
+
+    def prune(self, pct, mode='random'):
+        if self.e_pool_size is not None:
+            num_to_keep = int(self.e_pool_size * (1 - pct))
+            if mode == 'random':
+                if num_to_keep > 0:
+                    idx = torch.randperm(self.e_pool_size)[:num_to_keep]
+                    print(f'Pruning {self.e_pool_size - num_to_keep} prompts')
+                    print(f'Keeping prompts {idx}')
+                    self.e_pool_size = num_to_keep
+                    for e in self.e_layers:
+                        K = getattr(self, f'e_k_{e}')
+                        A = getattr(self, f'e_a_{e}')
+                        P = getattr(self, f'e_p_{e}')
+                        k = torch.nn.Parameter(K[idx])
+                        a = torch.nn.Parameter(A[idx])
+                        p = torch.nn.Parameter(P[idx])
+                        setattr(self, f'e_p_{e}', p)
+                        setattr(self, f'e_k_{e}', k)
+                        setattr(self, f'e_a_{e}', a)
+            else:
+                raise NotImplementedError
+
+
+class HideEPrompt(nn.Module):
+    def __init__(self, length=5, embed_dim=768, embedding_key='mean', prompt_init='uniform', prompt_pool=False,
+                 prompt_key=False, pool_size=None, top_k=None, batchwise_prompt=False, prompt_key_init='uniform',
+                 num_layers=1, use_prefix_tune_for_e_prompt=False, num_heads=-1, same_key_value=False, ):
+        super().__init__()
+
+        self.length = length
+        self.prompt_pool = prompt_pool
+        self.embedding_key = embedding_key
+        self.prompt_init = prompt_init
+        self.prompt_key = prompt_key
+        self.pool_size = pool_size
+        self.top_k = top_k
+        self.batchwise_prompt = batchwise_prompt
+        self.num_layers = num_layers
+        self.use_prefix_tune_for_e_prompt = use_prefix_tune_for_e_prompt
+        self.num_heads = num_heads
+        self.same_key_value = same_key_value
+
+        if self.prompt_pool:
+            # user prefix style
+            if self.use_prefix_tune_for_e_prompt:
+                assert embed_dim % self.num_heads == 0
+                if self.same_key_value:
+                    prompt_pool_shape = (self.num_layers, 1, self.pool_size, self.length,
+                                         self.num_heads, embed_dim // self.num_heads)
+
+                    if prompt_init == 'zero':
+                        self.prompt = nn.Parameter(torch.zeros(prompt_pool_shape))
+                    elif prompt_init == 'uniform':
+                        self.prompt = nn.Parameter(torch.randn(prompt_pool_shape))
+                        nn.init.uniform_(self.prompt, -1, 1)
+                    self.prompt = self.prompt.repeat(1, 2, 1, 1, 1, 1)
+                else:
+                    prompt_pool_shape = (self.num_layers, 2, self.pool_size, self.length,
+                                         self.num_heads, embed_dim // self.num_heads)
+                    if prompt_init == 'zero':
+                        self.prompt = nn.Parameter(torch.zeros(prompt_pool_shape))
+                    elif prompt_init == 'uniform':
+                        self.prompt = nn.Parameter(torch.randn(
+                            prompt_pool_shape))  # num_layers, 2, pool_size, length, num_heads, embed_dim // num_heads
+                        nn.init.uniform_(self.prompt, -1, 1)
+            else:
+                prompt_pool_shape = (
+                self.num_layers, self.pool_size, self.length, embed_dim)  # TODO fix self.num_layers = 1
+                if prompt_init == 'zero':
+                    self.prompt = nn.Parameter(torch.zeros(prompt_pool_shape))
+                elif prompt_init == 'uniform':
+                    self.prompt = nn.Parameter(torch.randn(prompt_pool_shape))
+                    nn.init.uniform_(self.prompt, -1, 1)
+
+        # if using learnable prompt keys
+        if prompt_key:
+            key_shape = (pool_size, embed_dim)
+            if prompt_key_init == 'zero':
+                self.prompt_key = nn.Parameter(torch.zeros(key_shape))
+            elif prompt_key_init == 'uniform':
+                self.prompt_key = nn.Parameter(torch.randn(key_shape))
+                nn.init.uniform_(self.prompt_key, -1, 1)
+        else:
+            # else use mean of prompt as key
+            # only compatible with prompt, not prefix
+            prompt_mean = torch.mean(self.prompt, dim=[0, 2])
+            self.prompt_key = prompt_mean
+
+    def l2_normalize(self, x, dim=None, epsilon=1e-12):
+        """Normalizes a given vector or matrix."""
+        square_sum = torch.sum(x ** 2, dim=dim, keepdim=True)
+        x_inv_norm = torch.rsqrt(torch.maximum(square_sum, torch.tensor(epsilon, device=x.device)))
+        return x * x_inv_norm
+
+    def forward(self, x_embed, prompt_mask=None, prompt_idx=None, prompt_weight=None, prompt_momentum=0):
+        #assert prompt_mask is not None or prompt_idx is not None or prompt_weight is not None
+        assert self.prompt_pool, "In HiDe-Prompt, 'prompt_pool' must be set to True"
+        out = dict()
+        if self.prompt_pool:
+            idx = prompt_idx
+
+            if self.batchwise_prompt and prompt_idx is not None:
+                prompt_id, id_counts = torch.unique(prompt_idx, return_counts=True, sorted=True)
+
+                if prompt_id.shape[0] < self.pool_size:
+                    prompt_id = torch.cat([prompt_id, torch.full((self.pool_size - prompt_id.shape[0],),
+                                                                 torch.min(prompt_idx.flatten()),
+                                                                 device=prompt_id.device)])
+                    id_counts = torch.cat(
+                        [id_counts, torch.full((self.pool_size - id_counts.shape[0],), 0, device=id_counts.device)])
+                _, major_idx = torch.topk(id_counts, k=self.top_k)  # top_k
+                major_prompt_id = prompt_id[major_idx]  # top_k
+                # expand to batch
+                idx = major_prompt_id.expand(x_embed.shape[0], -1).contiguous()  # B, top_k
+
+            if prompt_mask is not None:
+                idx = prompt_mask  # B, top_k
+            if idx is not None:
+                out['prompt_idx'] = idx
+            if self.use_prefix_tune_for_e_prompt:
+                if prompt_weight is not None:
+                    batched_prompt_raw = torch.einsum("bp,ndplhe->ndblhe", prompt_weight,
+                                                      self.prompt)  # num_layers, 2, B, top_k, length, C
+                    batched_prompt_raw = batched_prompt_raw.unsqueeze(3)
+                    num_layers, dual, batch_size, top_k, length, num_heads, heads_embed_dim = batched_prompt_raw.shape
+                    # print(top_k)
+                    batched_prompt = batched_prompt_raw.reshape(
+                        num_layers, batch_size, dual, top_k * length, num_heads, heads_embed_dim
+                    )
+                elif prompt_momentum > 0 and prompt_mask is not None:
+                    with torch.no_grad():
+                        batched_prompt_momentum = self.prompt[:, :, 0:idx[0][0]].detach().clone().mean(2,
+                                                                                                       keepdim=True).unsqueeze(
+                            2).repeat(1, 1, idx.shape[0], 1, 1, 1, 1)
+                    batched_prompt_raw = (1 - prompt_momentum) * self.prompt[:, :,
+                                                                 idx] + prompt_momentum * batched_prompt_momentum
+                    num_layers, dual, batch_size, top_k, length, num_heads, heads_embed_dim = batched_prompt_raw.shape
+                    batched_prompt = batched_prompt_raw.reshape(
+                        num_layers, batch_size, dual, top_k * length, num_heads, heads_embed_dim
+                    )
+
+                else:
+                    batched_prompt_raw = self.prompt[:, :, idx]  # num_layers, B, top_k, length, C
+                    num_layers, dual, batch_size, top_k, length, num_heads, heads_embed_dim = batched_prompt_raw.shape
+                    batched_prompt = batched_prompt_raw.reshape(
+                        num_layers, batch_size, dual, top_k * length, num_heads, heads_embed_dim
+                    )
+            else:
+                if prompt_weight is not None:
+                    batched_prompt_raw = torch.einsum("bp,npld->nbpld", prompt_weight, self.prompt)
+                    num_layers, batch_size, top_k, length, embed_dim = batched_prompt_raw.shape
+                    batched_prompt = batched_prompt_raw.reshape(
+                        num_layers, batch_size, top_k * length, embed_dim
+                    )
+                else:
+                    batched_prompt_raw = self.prompt[:, idx]
+                    num_layers, batch_size, top_k, length, embed_dim = batched_prompt_raw.shape
+                    batched_prompt = batched_prompt_raw.reshape(
+                        num_layers, batch_size, top_k * length, embed_dim
+                    )
+
+        out['batched_prompt'] = batched_prompt
+
+        return out
+
+
+def ortho_penalty(t):
+    return ((t @ t.T - torch.eye(t.shape[0]).to(t.device)) ** 2).mean()
+
+
+def tensor_prompt(a, b, c=None, ortho=False):
+    if c is None:
+        p = torch.nn.Parameter(torch.FloatTensor(a,b), requires_grad=True)
+    else:
+        p = torch.nn.Parameter(torch.FloatTensor(a,b,c), requires_grad=True)
+    if ortho:
+        nn.init.orthogonal_(p)
+    else:
+        nn.init.uniform_(p)
+    return p

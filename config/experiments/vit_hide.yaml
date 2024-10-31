@@ -1,0 +1,95 @@
+defaults:
+  - data: cifar100_order1
+  - module: module
+  - wandb: wandb
+  - _self_
+
+seed_everything: 1
+accelerator: gpu
+strategy: null
+alsologtostderr: True
+showprefixforinfo: False
+verbosity: 0
+devices: 1
+num_nodes: 1
+precision: 32
+benchmark: True
+deterministic: True
+checkpoint: False
+evaluate: False
+
+module:
+  model:
+    backbone: ViT-B_16_hide
+    freeze:
+      - blocks
+      - patch_embed
+      - cls_token
+      - norm
+      - pos_embed
+    backbone_kwargs:
+      prompt_pool: True
+      shared_prompt_pool: True
+      shared_prompt_key: False
+      pool_size: 10
+      prompt_length: 5
+      top_k: 1
+      prompt_init: uniform
+      prompt_key: False
+      prompt_key_init: uniform
+      use_prompt_mask: False
+      embedding_key: cls
+      batchwise_prompt: False
+      num_classes: ${data.num_classes}
+      head_type: token
+      use_g_prompt: False
+      g_prompt_length: 5
+      g_prompt_layer_idx: []
+      use_prefix_tune_for_g_prompt: False
+      use_e_prompt: True
+      e_prompt_layer_idx:
+        - 0
+        - 1
+        - 2
+        - 3
+        - 4
+      use_prefix_tune_for_e_prompt: True
+    query: ViT-B_16_hide
+    adapt_query: True
+    query_kwargs:
+      prompt_pool: False
+      pool_size: 0
+      prompt_length: 0
+      head_type: token
+    query_train_kwargs:
+      num_epochs: 1
+      loss: cross_entropy
+      lr: 0.00075
+
+  adapt_blocks: [0]
+  pet_cls: HIDE
+  pet_kwargs:
+    train_tap: True
+    train_mask: True
+    pull_constraint: False
+    pull_constraint_coeff: 0.0
+    predefined_key: ''
+    shared_prompt_pool: False
+    shared_prompt_key: False
+    reinit_optimizer: True
+    orth_coeff: 0.0
+    prompt_momentum: 0.01
+    ca_storage_efficient_method: multi-centroid
+    n_centroids: 10
+    crct_epochs: 30
+    ca_lr: 0.00047
+    weight_decay: 5e-4
+    batch_size: 16
+  summary_depth: 0
+  clip_grad_norm: 1.0
+  optimizer:
+    lr: 0.001875
+
+data:
+  dataloader:
+    batch_size: 24

@@ -1,8 +1,0 @@
-# @package _global_
-
-defaults:
-  - vit_lora_pool
-  - override ../hydra/launcher: 2080ti
-
-wandb:
-  notes: "Initial test of a PoolLoRA model on CIFAR-100"

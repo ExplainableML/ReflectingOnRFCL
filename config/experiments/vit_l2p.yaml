@@ -62,9 +62,13 @@ module:
     reinit_optimizer: True
   summary_depth: 0
   clip_grad_norm: 1.0
+  debug: False
+  num_epochs: 5
+  num_freeze_epochs: 0
   optimizer:
     lr: 0.001875
 
 data:
   dataloader:
     batch_size: 16
+  class_order: ${seed_everything}

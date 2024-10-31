@@ -1,0 +1,51 @@
+defaults:
+  - data: cifar100_order1
+  - module: module
+  - wandb: wandb
+  - _self_
+
+seed_everything: 1
+accelerator: gpu
+strategy: null
+alsologtostderr: True
+showprefixforinfo: False
+verbosity: 0
+devices: 1
+num_nodes: 1
+precision: 32
+benchmark: True
+deterministic: True
+checkpoint: False
+evaluate: False
+
+module:
+  model:
+    backbone: ViT-B_16_lae
+    backbone_kwargs: {}
+    head_kwargs: {}
+    query: None
+    adapt_query: False
+    query_kwargs: {}
+  adapt_blocks: []
+  pet_cls: None
+  pet_kwargs:
+    rank: 0
+    scale: null
+    pool_size: 0
+    use_key: False
+    key_init: None
+    top_k: 0
+    embed_key: None
+    pull_constraint: False
+    pull_constraint_coeff: 0.0
+    push_constraint: False
+    push_constraint_coeff: 0.0
+    batchwise: False
+  num_emas: 0
+  debug: False
+  num_freeze_epochs: 0
+  optimizer:
+    lr: 0.0003
+
+data:
+  class_order: ${seed_everything}

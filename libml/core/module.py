@@ -29,9 +29,10 @@ from ..optim import (
     create_optimizer,
     create_scheduler,
 )
-from ..model.utils import freeze, unfreeze, get_cifar100_mapping, calculate_lls_stats
+from ..model.utils import freeze, unfreeze, get_cifar100_mapping, calculate_lls_stats, EWC, hide_transfer_prompt, _compute_mean
 from ..utils.tensorboard import TensorboardWriter
 from .abc import DataModuleABC, ModuleABC, TrainerABC
+from ..model.head.dynamic_nmc import DynamicNMCHead
 
 
 @dataclass
@@ -75,8 +76,16 @@ class Module(ModuleABC):
         if self.cfg.model.adapt_query:
             query_optimizer, self.query_scheduler = self.configure_optimizer(query=True)
             self.query_function_wrap, self.query_optimizer = self.wrap(self.query_function, query_optimizer)
+        if self.cfg.model.head == 'DynamicSimpleHeadBiC':
+            self.bic_optimizer, _ = self.configure_optimizer(bic=True)
+        else:
+            self.bic_optimizer = None
 
-        #logging.info(f"==> model overview:\n{self.model}")
+        if self.cfg.pet_kwargs.train_tap and self.current_task == 0:
+            self.cls_mean, self.cls_cov = dict(), dict()
+            self.query_cls_mean, self.query_cls_cov = dict(), dict()
+
+        logging.info(f"==> model overview:\n{self.model}")
 
         if self.cfg.summary_depth < 0 or not self.cfg.pet_cls.startswith('LAE'):
             return
@@ -96,33 +105,72 @@ class Module(ModuleABC):
 
     def setup_model(self):
         if self.model is None:
-            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith('DP') or self.cfg.pet_kwargs.embed_key == "cls":
-                if self.cfg.model.backbone_kwargs.prompt_pool != 'flex' and self.cfg.model.backbone_kwargs.prompt_pool:
-                    if not self.cfg.model.query.endswith('ft'):
-                        self.query_function = Model(self.cfg.model, query=True)
+            if self.cfg.pet_cls.startswith('L2P') or self.cfg.pet_cls.startswith(
+                    'DP') or self.cfg.pet_cls == 'CODA' or self.cfg.pet_cls == 'HIDE' or self.cfg.pet_kwargs.embed_key == "cls":
+                if self.cfg.pet_cls != "L2P" or (
+                        self.cfg.model.backbone_kwargs.prompt_pool != 'flex' and self.cfg.model.backbone_kwargs.prompt_pool):
+                    if self.cfg.pet_cls == 'HIDE':
+                        query_cfg = copy.deepcopy(self.cfg.model)
+                        query_cfg.backbone_kwargs.use_e_prompt = False
+                        query_cfg.backbone_kwargs.use_g_prompt = False
+                        query_cfg.backbone_kwargs.prompt_pool = False
+                        self.query_function = Model(query_cfg)
+                        self.query_function.to(self.device)
+                    elif not self.cfg.model.query.endswith('ft'):
+                        self.query_function = 'model'
                     else:
                         self.query_function = Model(self.cfg.model, query=True)
-                        #self.query_function = timm.create_model('vit_base_patch16_224', pretrained=True, num_classes=100)
-                        self.query_function.backbone.head = torch.nn.Linear(768, 100)
-                        if self.cfg.model.query.endswith('ft'):
-                            fine_tune_checkpoint = torch.load('data/cifar100/cifar100_finetune.pt', map_location=torch.device('cpu'))
-                            fine_tune_checkpoint = {k.replace('module.', 'backbone.'): v for k, v in fine_tune_checkpoint.items()}
-                            self.query_function.load_state_dict(fine_tune_checkpoint)
-                            logging.info(f"==> load fine tuned query function")
-                    self.query_function.to(self.device).eval()
+                        # self.query_function = timm.create_model('vit_base_patch16_224', pretrained=True, num_classes=100)
+                        self.query_function.backbone.head = torch.nn.Linear(768, self.datamodule.cfg.num_classes)
+                        if self.datamodule.cfg.dataset == 'cifar100':
+                            fine_tune_checkpoint = torch.load('data/cifar100/cifar100_finetune.pt',
+                                                              map_location=torch.device('cpu'))
+                        elif self.datamodule.cfg.dataset == 'imagenet-r':
+                            fine_tune_checkpoint = torch.load('data/imagenet-r/imagenet_r_finetune.pt',
+                                                              map_location=torch.device('cpu'))
+                        else:
+                            raise NotImplementedError
+                        fine_tune_checkpoint = {k.replace('module.', 'backbone.'): v for k, v in
+                                                fine_tune_checkpoint.items()}
+                        self.query_function.load_state_dict(fine_tune_checkpoint)
+                        logging.info(f"==> load fine tuned query function")
+                        self.query_function.to(self.device).eval()
                     logging.info(f"==> query overview:\n{self.model}")
             self.model = Model(self.cfg.model)
             # if self.cfg.pet_cls.startswith('LAE'):
             for task_id in range(self.current_task):
-                self.model.head.append(self.datamodule.num_classes_of(task_id))
+                if self.cfg.pet_cls == 'ADAM' or self.cfg.pet_cls == 'RP':
+                    self.model.backbone.update_fc(self.datamodule.num_seen_classes, device=self.device)
+                else:
+                    if isinstance(self.model.head, nn.ModuleList):
+                        for h in range(len(self.model.head)):
+                            self.model.head[h].append(self.datamodule.num_classes_of(task_id))
+                    self.model.head.append(self.datamodule.num_classes_of(task_id))
+                    if self.cfg.pet_cls == "HIDE":
+                        self.query_function.head.append(self.datamodule.num_classes_of(task_id))
 
         if self.cfg.pet_cls == 'LLS':
             self.model.backbone.setup_task()
         if self.cfg.pet_cls == "L2P" and self.cfg.model.backbone_kwargs.prompt_pool == 'flex':
             self.model.backbone.prompt.add_prompt()
+            if self.cfg.model.backbone_kwargs.prompt_agg == 'concat':
+                self.model.backbone.expand_position_embedding()
 
         # if self.cfg.pet_cls.startswith('LAE'):
-        self.model.head.append(self.datamodule.num_new_classes)
+        if self.cfg.pet_cls.startswith('ADAM') or self.cfg.pet_cls.startswith('RP'):
+            if self.cfg.pet_cls.startswith('RP'):
+                # temporarily remove RP weights
+                del self.model.backbone.fc
+                self.model.backbone.fc = None
+            self.model.backbone.update_fc(self.datamodule.num_seen_classes, device=self.device)
+        else:
+            if isinstance(self.model.head, nn.ModuleList):
+                for h in range(len(self.model.head)):
+                    self.model.head[h].append(self.datamodule.num_new_classes)
+            else:
+                self.model.head.append(self.datamodule.num_new_classes)
+                if self.cfg.pet_cls == "HIDE":
+                    self.query_function.head.append(self.datamodule.num_new_classes)
         if self.cfg.pet_cls == "PoolLoRA" and self.cfg.pet_kwargs.embed_key == "oracle" and self.current_task > 0:
             for pet in self.pets:
                 pet.current_task = self.current_task
@@ -139,18 +187,16 @@ class Module(ModuleABC):
         return {
             k: v
             for k, v in state_dict.items()
-            if not k.startswith("model_wrap.")
         }
 
     def on_load_checkpoint(self, ckpt):
-        state_dict = self.filter_state_dict(ckpt["state_dict"])
-        self.load_state_dict(state_dict, strict=False)
-        self.optimizer.load_state_dict(ckpt["optimizer"])
-        self.scheduler.load_state_dict(ckpt["scheduler"])
+        self.load_state_dict(ckpt['state_dict'], strict=False)
+        #self.optimizer.load_state_dict(ckpt["optimizer"], strict=False)
+        #self.scheduler.load_state_dict(ckpt["scheduler"])
         self.current_epoch = ckpt["epoch"] + 1
 
     def on_save_checkpoint(self, ckpt):
-        ckpt["state_dict"] = self.filter_state_dict(self.state_dict())
+        ckpt["state_dict"] = self.state_dict()
         ckpt["optimizer"] = self.optimizer.state_dict()
         ckpt["scheduler"] = self.scheduler.state_dict()
         ckpt["epoch"] = self.current_epoch
@@ -177,7 +223,8 @@ class Module(ModuleABC):
             if self.cfg.pet_cls == "GDumb":
                 loader = self.datamodule.memory.get_data_loader(self.datamodule.cfg.dataloader.batch_size)
             else:
-                loader = self.trainer.setup_dataloaders(self.datamodule.train_dataloader(with_memory=False, only_memory=True))
+                loader = self.trainer.setup_dataloaders(
+                    self.datamodule.train_dataloader(with_memory=False, only_memory=True))
         else:
             loader = self.trainer.setup_dataloaders(self.train_loader)
         num_batches = len(loader)
@@ -187,6 +234,8 @@ class Module(ModuleABC):
                 unfreeze(self.query_pets)
             elif self.cfg.model.query.endswith('l2p'):
                 unfreeze(self.query_function.backbone.prompt)
+            elif self.cfg.model.query.endswith('hide'):
+                unfreeze(self.query_function.head)
             else:
                 raise NotImplementedError
 
@@ -194,39 +243,80 @@ class Module(ModuleABC):
                 self.train_query_epoch(loader, num_batches)
                 self.evaluate_query(getattr(self, "val_loader", None))
 
+            if self.cfg.pet_kwargs.train_tap:
+                _compute_mean(mode=f'{self.cfg.pet_cls}-Q', model=self.query_function, query_function=None, data_loader=loader,
+                              cls_mean=self.query_cls_mean, cls_cov=self.query_cls_cov, device=self.device, task_id=self.current_task,
+                              args=self.cfg.pet_kwargs, debug=self.cfg.debug)
+                if self.current_task >= 0:
+                    self.hide_train_task_adaptive_prediction(self.query_function, self.query_cls_mean, self.query_cls_cov, self.cfg.pet_kwargs)
+                self.evaluate_query(getattr(self, "val_loader", None))
+
             if self.cfg.model.query.endswith('lae'):
                 freeze(self.query_pets)
             elif self.cfg.model.query.endswith('l2p'):
                 freeze(self.query_function.backbone.prompt)
+            elif self.cfg.model.query.endswith('hide'):
+                freeze(self.query_function.head)
             else:
                 raise NotImplementedError
 
-        if self.cfg.pet_cls == 'LLS':
-            logging.info(f"==> collect stats")
-            with torch.no_grad():
-                for i, batch in enumerate(loader):
-                    if self.cfg.debug and i > 100:
-                        break
-                    batch = self.to_device(batch[:2])
-                    self.model.backbone.collect_stats(batch[0], batch[1])
-                logging.info(f"==> finalize stats")
-                self.model.backbone.finalize_stats()
+        if self.cfg.pet_cls == 'LLS' or (self.cfg.model.head == "DynamicNMCHead" and self.cfg.pet_cls == "None"):
+            self.collect_stats(loader)
+
+        if self.cfg.pet_cls == 'HIDE':
+            # transfer previous learned prompt to new task
+            hide_transfer_prompt(self.cfg.model.backbone_kwargs, self.model.backbone, self.optimizer, self.datamodule.current_task)
 
         self.train()
-        num_epochs = self.cfg.num_epochs
-        if not (self.cfg.pet_cls == "GDumb" or self.datamodule.cfg.memory.algo_name == "pdumb") or mode == "memtrain":
-            for self.current_epoch in range(self.current_epoch, num_epochs):
-                self.pre_train_epoch()
-                self.train_epoch(loader, num_batches)
-                if self.cfg.schedule_unit == "epoch":
-                    self.scheduler.step()
+        num_epochs = self.cfg.num_epochs if isinstance(self.cfg.num_epochs, int) else self.cfg.num_epochs[
+            self.current_task]
+        if not (
+                self.cfg.pet_cls == "GDumb" or self.datamodule.cfg.memory.algo_name == "pdumb_only") or mode == "memtrain":
+            if self.cfg.pet_cls.startswith('ADAM') or self.cfg.pet_cls.startswith('RP'):
+                self.adam_train(loader, self.val_loader, loader)
+            else:
+                for self.current_epoch in range(self.current_epoch, num_epochs):
+                    if not (self.cfg.pet_cls == "None" and self.cfg.model.head == "DynamicNMCHead") and \
+                            not (self.cfg.pet_cls.startswith('ADAM_old') and self.current_task > 0):
+                        self.pre_train_epoch()
+                        if self.cfg.model.head == "DynamicSimpleHeadBiC":
+                            self.model.head.freeze_bias_layers()
+                        self.train_epoch(loader, num_batches, mode=mode)
+                        if self.cfg.schedule_unit == "epoch":
+                            logging.info(f"==> scheduler step")
+                            self.scheduler.step()
 
-                next_epoch = self.current_epoch + 1
-                interval = self.cfg.eval_every_n_epoch
-                if next_epoch % interval == 0 or next_epoch == self.cfg.num_epochs:
-                    self.evaluate(getattr(self, "val_loader", None))
-                    # self.trainer.save_checkpoint()
-                self.post_train_epoch()
+                    if self.cfg.pet_cls.startswith('ADAM_old'):
+                        if self.current_task == 0 and self.current_epoch + 1 == num_epochs:
+                            self.model.backbone.train_mode = False
+                            self.model.head = DynamicNMCHead(self.datamodule.cfg.num_increment_classes,
+                                                             self.cfg.model.head_kwargs.num_features * 2).to(
+                                self.device)
+                            self.cfg.model.head = "DynamicSimpleHead"
+                            freeze(self.model.head)
+                            logging.info(f"==> switch to nmc inference mode")
+                            self.collect_stats(loader)
+                        elif self.current_task > 0:
+                            self.collect_stats(loader)
+
+                    if self.cfg.model.head == "DoubleHead":
+                        self.model.head[1].reset_current_parameters()
+                        self.collect_stats(loader)
+
+                    if self.cfg.model.head == "DynamicSimpleHeadBiC" and self.current_task > 0 and self.current_epoch + 1 == num_epochs:
+                        bic_val_loader = self.datamodule.bic_val_dataloader()
+                        self.model.eval()
+                        self.model.head.unfreeze_bias_layers()
+                        logging.info(f"==> train bias correction layers")
+                        self.train_epoch(bic_val_loader, num_batches, mode='bictrain')
+                        self.model.head.freeze_bias_layers()
+                        self.model.head.print_bias_layers()
+
+                    next_epoch = self.current_epoch + 1
+                    interval = self.cfg.eval_every_n_epoch
+                    if next_epoch % interval == 0 or next_epoch == self.cfg.num_epochs:
+                        self.evaluate(getattr(self, "val_loader", None))
+                    self.post_train_epoch()
 
         if self.global_rank == 0 and self.datamodule.memory is not None and mode != "memtrain":
             if self.cfg.pet_cls == "GDumb" or 'mem' in self.cfg.pet_cls:
@@ -237,6 +327,48 @@ class Module(ModuleABC):
                 kwargs = dict(mock_test=True, with_memory=False)
                 loader_train = self.datamodule.train_dataloader(**kwargs)
                 self.datamodule.memory.update(model, loader_train)
+
+        if self.cfg.pet_kwargs.train_tap:
+            logging.info('-----Train TAP-----')
+            _compute_mean(mode=self.cfg.pet_cls, model=self.model, query_function=self.query_function, data_loader=loader,
+                          cls_mean=self.cls_mean, cls_cov=self.cls_cov, device=self.device, task_id=self.current_task,
+                          args=self.cfg.pet_kwargs, debug=self.cfg.debug)
+            if self.current_task > 0:
+                self.hide_train_task_adaptive_prediction(self.model, self.cls_mean, self.cls_cov, self.cfg.pet_kwargs)
+            self.evaluate(getattr(self, "val_loader", None))
+
+    def collect_stats(self, loader):
+        logging.info(f"==> collect stats task {self.current_task}")
+        self.model.eval()
+        features, labels = [], []
+        with torch.no_grad():
+            for i, batch in enumerate(loader):
+                if self.cfg.debug: # and i > 100:
+                    break
+                batch = self.to_device(batch[:2])
+                if self.cfg.model.head == "DoubleHead" and self.model.head[1].use_rp:
+                    f = self.model.backbone(batch[0])['pre_logits']
+                    l = batch[1]
+                    features.append(f.cpu())
+                    labels.append(l.cpu())
+                else:
+                    if self.cfg.pet_cls == 'LLS':
+                        self.model.backbone.collect_stats(batch[0], batch[1])
+                    self((batch[0], 'collect', batch[1]))
+            if self.cfg.pet_cls == 'LLS':
+                logging.info(f"==> finalize stats")
+                self.model.backbone.finalize_stats()
+            if self.cfg.model.head == "DoubleHead" and self.model.head[1].use_rp:
+                if len(features) > 0:
+                    features = torch.cat(features)
+                    labels = torch.cat(labels)
+                else:
+                    features = torch.randn(1000, 768)
+                    labels = torch.randint(0, 10, (1000,))
+                #labels = labels - self.datamodule.num_old_classes
+                if self.current_task == 0:
+                    self.model.head[1].setup_RP(self.datamodule.cfg.num_classes, self.device)
+                self.model.head[1].update_RP(features, labels, self.datamodule.cfg.num_classes, self.device)
 
     def train_query_epoch(self, loader, num_batches):
         self.query_optimizer.zero_grad()
@@ -257,13 +389,18 @@ class Module(ModuleABC):
                 if self.cfg.debug:
                     break
 
-    def train_epoch(self, loader, num_batches):
+    def train_epoch(self, loader, num_batches, mode: str = "train"):
         nt = len(str(self.datamodule.scenario_train.nb_tasks - 1))
-        ne = len(str(self.cfg.num_epochs - 1))
+        ne = len(str(self.cfg.num_epochs - 1)) if isinstance(self.cfg.num_epochs, int) else len(
+            str(self.cfg.num_epochs[self.current_task] - 1))
         nb = len(str(num_batches - 1))
         na = max(self.cfg.accumulate_grad, 1)
         fmt = f"T%0{nt}d-E%0{ne}d-B%0{nb}d | "
-        self.optimizer.zero_grad()
+        backprop = sum([1 if p.requires_grad else 0 for p in self.model.parameters()])
+        if self.optimizer is not None:
+            self.optimizer.zero_grad()
+        if self.bic_optimizer is not None:
+            self.bic_optimizer.zero_grad()
         for batch_idx, batch in enumerate(loader):
             if num_batches - batch_idx < na:  # skip
                 continue
@@ -273,11 +410,15 @@ class Module(ModuleABC):
             skip_sync = na > 1 and (batch_idx + 1) % na != 0
             with self.trainer.no_backward_sync(self.model_wrap, skip_sync):
                 with self.autocast():
-                    loss, loss_dict = self.train_step(batch, batch_idx)
-                if not self.cfg.model.head == "KMeansHead":
+                    loss, loss_dict = self.train_step(batch, batch_idx, mode=mode)
+                if not (self.cfg.model.head == "KMeansHead" or (
+                        self.cfg.pet_cls == "None" and self.cfg.model.head != "DynamicSimpleHead")) and \
+                        not ((self.cfg.pet_cls.startswith("ADAM") or self.cfg.pet_cls.startswith("RP")) and self.current_task > 0) and backprop > 0:
                     self.backward(loss / na)
 
-            if (batch_idx + 1) % na == 0:
+            if (batch_idx + 1) % na == 0 and not (self.cfg.model.head == "KMeansHead" or (
+                    self.cfg.pet_cls == "None" and self.cfg.model.head != "DynamicSimpleHead")) and \
+                    not ((self.cfg.pet_cls.startswith("ADAM") or self.cfg.pet_cls.startswith("RP")) and self.current_task > 0) and backprop > 0:
                 if self.cfg.clip_grad_norm > 0:
                     args = (self.parameters(), self.cfg.clip_grad_norm)
                     loss_dict["grad_norm"] = nn.utils.clip_grad_norm_(*args)
@@ -285,8 +426,13 @@ class Module(ModuleABC):
                     args = (self.parameters(), self.cfg.clip_grad_value)
                     nn.utils.clip_grad_value_(params, *args)
 
-                if not self.cfg.model.head == "KMeansHead":
+                if mode == 'bictrain':
+                    self.bic_optimizer.step()
+                    self.bic_optimizer.zero_grad()
+                else:
                     self.optimizer.step()
+                    if self.cfg.regularization == 'si':
+                        self.regularizer.update_w(self.model)
                     self.optimizer.zero_grad()
 
             if self.cfg.schedule_unit == "step":
@@ -298,19 +444,20 @@ class Module(ModuleABC):
                 msg += " | ".join(
                     [f"{k}: {v:.4f}" for k, v in loss_dict.items()]
                 )
-                msg += f" | lr: {self.optimizer.param_groups[0]['lr']:.8f}"
+                msg += f" | lr: {self.optimizer.param_groups[0]['lr'] if self.optimizer is not None else 0:.8f}"
                 logging.info(msg)
                 loss_dict = {f"loss/{k}": v for k, v in loss_dict.items()}
             self.global_step += 1
             self.post_train_step()
 
-            if self.cfg.debug and batch_idx > 1:
+            if self.cfg.debug and batch_idx >= 1:
                 break
 
     def pre_eval_epoch(self):
         self.model.eval()
 
-        if self.cfg.pet_cls == "L2P" and self.cfg.model.backbone_kwargs.prompt_pool == 'flex':
+        if self.cfg.pet_cls == "L2P" and (self.cfg.model.backbone_kwargs.prompt_pool == 'flex' or
+            (hasattr(self.cfg.model.backbone_kwargs, "prompt_ema") and self.cfg.model.backbone_kwargs.prompt_ema)):
             self.model.backbone.prompt.mode_train = False
 
         if self.cfg.pet_cls.startswith('Pool'):
@@ -345,6 +492,9 @@ class Module(ModuleABC):
         return self(batch[0])
 
     def post_eval_epoch(self, *_):
+        if self.cfg.pet_cls == "L2P" and (self.cfg.model.backbone_kwargs.prompt_pool == 'flex' or
+            (hasattr(self.cfg.model.backbone_kwargs, "prompt_ema") and self.cfg.model.backbone_kwargs.prompt_ema)):
+            self.model.backbone.prompt.mode_train = True
         self.model.train()
 
     @torch.no_grad()
@@ -354,8 +504,11 @@ class Module(ModuleABC):
 
         result = self.eval_query_epoch(loader)
 
-        wb_log = {'Query Fine Sep': result[0],
-                  'Query Coarse Sep': result[1]}
+        if self.cfg.model.query.endswith('hide'):
+            wb_log = {'Query Acc': result,}
+        else:
+            wb_log = {'Query Fine Sep': result[0],
+                      'Query Coarse Sep': result[1]}
 
         if not self.cfg.debug:
             wandb.log(wb_log)
@@ -390,7 +543,7 @@ class Module(ModuleABC):
             render(self.val_task_local_accs),
         )
 
-        if self.cfg.pet_cls.startswith("Pool") and self.cfg.pet_kwargs.log_key_stats:
+        if self.cfg.pet_cls.startswith("Pool") and False: #self.cfg.pet_kwargs.log_key_stats:
             print("Logging pool keys to wandb...")
             keys = [[[key.cpu().tolist()] for key in pet.pool_keys.data] for pet in self.pets]
             key_dict = {f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"]) for b, block in
@@ -418,35 +571,44 @@ class Module(ModuleABC):
             key_dict = {}
             key_stats = {}
 
-        if self.cfg.pet_cls == 'L2P':
+        if (self.cfg.pet_cls == 'L2P' or self.cfg.pet_cls == 'CODA' or self.cfg.pet_cls == 'DP' or self.cfg.pet_cls == "HIDE") and \
+                not(hasattr(self.cfg.model.backbone_kwargs, 'patch_prompt') and self.cfg.model.backbone_kwargs.patch_prompt) and not self.cfg.debug:
             prompt_stats = {}
             labels = result[-1]
-            coarse_labels = torch.tensor([get_cifar100_mapping()[l.item()] for l in labels], device=labels.device)
             prompts = result[-2].mean(dim=1)
             num_classes = torch.unique(labels).shape[0]
             # compute prototype prompts for all classes
             fine_proto_prompts = torch.zeros(num_classes, prompts.shape[-1])
             for c in range(num_classes):
                 fine_proto_prompts[c] = prompts[labels == c].mean(dim=0)
-            coarse_proto_prompts = torch.zeros(20, prompts.shape[-1])
-            for c in range(20):
-                coarse_proto_prompts[c] = prompts[coarse_labels == c].mean(dim=0)
+            if self.datamodule.cfg.dataset == 'cifar100':
+                coarse_labels = torch.tensor([get_cifar100_mapping()[l.item()] for l in labels], device=labels.device)
+                coarse_proto_prompts = torch.zeros(20, prompts.shape[-1])
+                for c in range(20):
+                    coarse_proto_prompts[c] = prompts[coarse_labels == c].mean(dim=0)
+
+                prompt_stats['Coarse Prompt Similarity'] = torch.cosine_similarity(prompts,
+                                                                                   coarse_proto_prompts[coarse_labels],
+                                                                                   dim=1).mean()
             global_proto_prompt = fine_proto_prompts.mean(dim=0)
             # expand the global prompt to the same size as the prototype prompts
             global_proto_prompt = global_proto_prompt.expand_as(prompts)
             # compute similarity of prompts to prototypes
-            prompt_stats['Fine Prompt Similarity'] = torch.cosine_similarity(prompts, fine_proto_prompts[labels], dim=1).mean()
-            prompt_stats['Coarse Prompt Similarity'] = torch.cosine_similarity(prompts, coarse_proto_prompts[coarse_labels], dim=1).mean()
-            prompt_stats['Global Prompt Similarity'] = torch.cosine_similarity(prompts, global_proto_prompt, dim=1).mean()
-            proto_prompts_table = wandb.Table(data=[[fine_proto_prompts.cpu().tolist(), list(range(num_classes)), [get_cifar100_mapping()[c] for c in range(num_classes)]]], columns=[f"fine_proto_prompts", 'fine_labels', 'coarse_labels'])
-            prompt_stats['Prototype Prompts'] = proto_prompts_table
+            prompt_stats['Fine Prompt Similarity'] = torch.cosine_similarity(prompts, fine_proto_prompts[labels],
+                                                                             dim=1).mean()
+            prompt_stats['Global Prompt Similarity'] = torch.cosine_similarity(prompts, global_proto_prompt,
+                                                                               dim=1).mean()
+            #proto_prompts_table = wandb.Table(data=[[fine_proto_prompts.cpu().tolist(), list(range(num_classes)), [
+            #    get_cifar100_mapping()[c] if self.datamodule.cfg.dataset == 'cifar100' else 0 for c in
+            #    range(num_classes)]]], columns=[f"fine_proto_prompts", 'fine_labels', 'coarse_labels'])
+            #prompt_stats['Prototype Prompts'] = proto_prompts_table
         else:
             prompt_stats = {}
 
         if self.cfg.pet_cls == 'LLS':
-            labels = result[-1] # (B)
-            prompts = result[-2] # (L, num_classes, prompt_dim)
-            sim = result[-3] # (B, L, num_classes)
+            labels = result[-1]  # (B)
+            prompts = result[-2]  # (L, num_classes, prompt_dim)
+            sim = result[-3]  # (B, L, num_classes)
 
             lls_stats = calculate_lls_stats(sim, labels)
 
@@ -463,7 +625,9 @@ class Module(ModuleABC):
                     coarse_proto_sim[c] = torch.cosine_similarity(prompts, coarse_proto_prompt, dim=2).mean()
 
             prompt_stats['Coarse Prompt Similarity'] = coarse_proto_sim.mean().item()
-            prompt_stats['Global Prompt Similarity'] = torch.cosine_similarity(prompts, prompts.mean(dim=1).unsqueeze(1), dim=2).mean().item()
+            prompt_stats['Global Prompt Similarity'] = torch.cosine_similarity(prompts,
+                                                                               prompts.mean(dim=1).unsqueeze(1),
+                                                                               dim=2).mean().item()
 
         else:
             lls_stats = {}
@@ -473,9 +637,17 @@ class Module(ModuleABC):
         else:
             stored_labels = {}
 
+        if hasattr(self.cfg.model.backbone_kwargs, 'patch_prompt') and self.cfg.model.backbone_kwargs.patch_prompt:
+            patch_prompt = self.model.backbone.prompt.prompt.data.cpu()
+            patch_prompt = patch_prompt.permute(1, 2, 0).numpy()
+            prompt_vis = {'prompt_patch': wandb.Image(patch_prompt, caption='Patch Prompt')}
+        else:
+            prompt_vis = {}
+
         wb_log = {
             "Global Acc": float(self.val_acc.compute() * 100),
             "Predictions": result[0],
+            "Learning Rate": self.optimizer.param_groups[0]["lr"] if self.optimizer is not None else 0,
             **{f"Global Acc T{t + 1}": float(acc.compute() * 100) for t, acc in enumerate(self.val_task_accs)},
             **{f"Local Acc T{t + 1}": float(acc.compute() * 100) for t, acc in enumerate(self.val_task_local_accs)},
             **key_dict,
@@ -483,6 +655,7 @@ class Module(ModuleABC):
             **key_stats,
             **prompt_stats,
             **lls_stats,
+            **prompt_vis,
         }
         if not self.cfg.debug:
             wandb.log(wb_log)
@@ -490,14 +663,23 @@ class Module(ModuleABC):
             logging.info(wb_log)
 
     def configure_optimizer(
-            self, *modules: List[nn.Module]
+            self, *modules: List[nn.Module], cfg=None
     ) -> Tuple[Optimizer, LRScheduler]:
-        modules = modules if modules else [self.model]
-        optimizer = create_optimizer(self.cfg.optimizer, *modules)
-        num_steps = self.cfg.num_epochs
+        num_steps = self.cfg.num_epochs if isinstance(self.cfg.num_epochs, int) else self.cfg.num_epochs[
+            self.current_task]
         if self.cfg.schedule_unit == "step":
             num_steps *= len(self.datamodule.train_dataloader())
+        elif self.cfg.schedule_unit == "task":
+            if isinstance(self.cfg.scheduler.decay_rate, int):
+                if self.current_task > 1:
+                    self.cfg.optimizer.lr *= (1 - self.cfg.scheduler.decay_rate)
+            else:
+                self.cfg.optimizer.lr = self.cfg.scheduler.decay_rate[self.current_task]
+            num_steps = float("inf")
         elif self.cfg.schedule_unit == "none":
             num_steps = float("inf")
+        modules = modules if modules else [self.model]
+        cfg = cfg if cfg else self.cfg.optimizer
+        optimizer = create_optimizer(cfg, *modules)
         scheduler = create_scheduler(self.cfg.scheduler, optimizer, num_steps)
         return optimizer, scheduler

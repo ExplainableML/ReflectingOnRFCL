@@ -54,7 +54,6 @@ class AdapterMixin:
         module = get_submodule(self, name)
         if not isinstance(module, (Adapter, Conv2dAdapter)):
             assert kwargs == {}, f"Unknown kwargs: {kwargs.keys()}"
-
         if hasattr(self, "adapters") and name in self.adapters:
             return self.adapters[name](module, input, **kwargs)
         return module(input, **kwargs)

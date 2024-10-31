@@ -41,7 +41,7 @@ from timm.models.helpers import build_model_with_cfg, resolve_pretrained_cfg, na
 from timm.models.layers import PatchEmbed, Mlp, DropPath, trunc_normal_, lecun_normal_
 from timm.models.registry import register_model
 
-from ..pet import PromptPool, PromptL2P, PromptGenerator, PromptFlex
+from ..pet import PromptPool, PromptL2P, PromptGenerator, PromptFlex, PromptEMA
 
 _logger = logging.getLogger(__name__)
 
@@ -336,8 +336,9 @@ class VisionTransformer(nn.Module):
             weight_init='', embed_layer=PatchEmbed, norm_layer=None, act_layer=None, block_fn=Block,
             prompt_length=None, embedding_key='cls', prompt_init='uniform', prompt_pool=False, prompt_key=False,
             pool_size=None, top_k=None, batchwise_prompt=False, prompt_key_init='uniform', head_type='token',
-            use_prompt_mask=False, add_query=False, prompt_layer=0, prompt_pos='start', prompt_agg='avg',
-            pg_kwargs=None, pg_input_layer=None, ):
+            use_prompt_mask=False, add_query=False, prompt_layer=0, prompt_pos='start', prompt_agg='avg', prompt_noise=0.,
+            pg_kwargs=None, pg_input_layer=None, load_avg_prompt=False, patch_prompt=False, prompt_ema=False,
+            prompt_ema_decay=0.99, prompt_ema_freq=10):
         """
         Args:
             img_size (int, tuple): input image size
@@ -385,11 +386,11 @@ class VisionTransformer(nn.Module):
 
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim)) if class_token else None
         embed_len = num_patches if no_embed_class else num_patches + self.num_prefix_tokens
-        if prompt_length is not None and prompt_layer == 0 and prompt_pos != 'add':
+        if prompt_length is not None and prompt_length > 0 and prompt_layer == 0 and prompt_pos != 'add' and prompt_agg != 'concat':
             if pool_size is not None and prompt_pool != 'flex' and prompt_pool:
                 embed_len += prompt_length * top_k
             else:
-                embed_len += prompt_length
+                embed_len += max(prompt_length, 1)
         if add_query:
             assert prompt_pool
             embed_len += 1
@@ -399,15 +400,17 @@ class VisionTransformer(nn.Module):
 
         self.prompt_pool = prompt_pool
         self.prompt_init = prompt_init
+        self.prompt_length = prompt_length
         self.pg_input_layer = pg_input_layer
         self.head_type = head_type
         self.use_prompt_mask = use_prompt_mask
         self.prompt_layer = prompt_layer
+        self.patch_prompt = patch_prompt
 
         if prompt_length is not None:
             if prompt_pool == 'flex':
                 self.prompt = PromptFlex(length=prompt_length, embed_dim=embed_dim, prompt_init=prompt_init,
-                                         prompt_pos=prompt_pos, prompt_agg=prompt_agg)
+                                         prompt_pos=prompt_pos, prompt_noise=prompt_noise, prompt_agg=prompt_agg)
             elif pool_size is not None and prompt_pool:
                 self.prompt = PromptPool(length=prompt_length, embed_dim=embed_dim, embedding_key=embedding_key,
                                  prompt_init=prompt_init,
@@ -418,8 +421,12 @@ class VisionTransformer(nn.Module):
                 self.prompt = PromptGenerator(length=prompt_length, embed_length=embed_len, embed_dim=embed_dim,
                                               **pg_kwargs)
                 logging.info(f"==> prompt-gen:\n{self.prompt}")
+            elif prompt_ema:
+                self.prompt = PromptEMA(length=prompt_length, embed_dim=embed_dim, prompt_init=prompt_init,
+                                        prompt_pos=prompt_pos, prompt_noise=prompt_noise, ema_decay=prompt_ema_decay)
             elif prompt_length > 0:
-                self.prompt = PromptL2P(length=prompt_length, embed_dim=embed_dim, prompt_init=prompt_init, prompt_pos=prompt_pos)
+                self.prompt = PromptL2P(length=prompt_length, embed_dim=embed_dim, prompt_init=prompt_init,
+                                        prompt_pos=prompt_pos, prompt_noise=prompt_noise, load_prompt=load_avg_prompt, patch_prompt=patch_prompt)
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         self.blocks = nn.Sequential(*[
@@ -478,6 +485,15 @@ class VisionTransformer(nn.Module):
             self.global_pool = global_pool
         self.head = nn.Linear(self.embed_dim, num_classes) if num_classes > 0 else nn.Identity()
 
+    def expand_position_embedding(self, expand_len=None):
+        # expand the pos embed by repeating the first position embed expand_len times and add to the original pos embed
+        if expand_len is None:
+            expand_len = self.prompt_length
+        assert expand_len > 0
+        new_pos_embed = torch.cat([self.pos_embed[:, :1, :].repeat(1, expand_len, 1), self.pos_embed], dim=1)
+        self.pos_embed = nn.Parameter(new_pos_embed)
+        self.embed_len += expand_len
+
     def prompt_forward_features(self, x, cls_features, task_id, train):
         if self.use_prompt_mask and train:
             start = task_id * self.prompt.top_k
@@ -499,6 +515,8 @@ class VisionTransformer(nn.Module):
             elif self.pg_input_layer == 'cls' and cls_features is not None:
                 f = cls_features
             res = self.prompt(x, f)
+        elif self.patch_prompt:
+            res = self.prompt(x, patch_emb=self.patch_embed)
         else:
             res = self.prompt(x, prompt_mask=prompt_mask, cls_features=cls_features)
         return res
@@ -512,9 +530,11 @@ class VisionTransformer(nn.Module):
         else:
             cls_features = None
 
+        mode_query = cls_features == 'query'
+
         x = self.patch_embed(x)
 
-        if hasattr(self, 'prompt') and self.prompt_layer == 0:
+        if hasattr(self, 'prompt') and self.prompt_layer == 0 and not mode_query:
             res = self.prompt_forward_features(x, cls_features, task_id, train)
             self.total_prompt_len = res['total_prompt_len']
             x = res['prompted_embedding']
@@ -523,9 +543,16 @@ class VisionTransformer(nn.Module):
         if self.cls_token is not None:
             x = torch.cat((self.cls_token.expand(x.shape[0], -1, -1), x), dim=1)
 
-        x = self.pos_drop(x + self.pos_embed)
+        if mode_query:
+            # pad x to embed_len in 1st dim
+            pad_len = self.embed_len - x.shape[1]
+            pad_x = torch.cat((torch.zeros(x.shape[0], pad_len, x.shape[-1]).to(x.device), x), dim=1)
+            pad_f = pad_x + self.pos_embed
+            x = pad_f[:, pad_len:, :]
+        else:
+            x = self.pos_drop(x + self.pos_embed)
 
-        if hasattr(self, 'prompt') and self.prompt_layer > 0:
+        if hasattr(self, 'prompt') and self.prompt_layer > 0 and not mode_query:
             for b, block in enumerate(self.blocks):
                 if b == self.prompt_layer:
                     res = self.prompt_forward_features(x, cls_features, task_id, train)

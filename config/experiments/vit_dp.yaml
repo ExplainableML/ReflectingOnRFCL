@@ -68,3 +68,4 @@ module:
 data:
   dataloader:
     batch_size: 16
+  class_order: ${seed_everything}

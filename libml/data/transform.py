@@ -6,6 +6,9 @@ import torchvision.transforms as T
 IMGNET_MEAN = [0.485, 0.456, 0.406]
 IMGNET_STD = [0.229, 0.224, 0.225]
 
+VIT_MEAN = [0.5, 0.5, 0.5]
+VIT_STD = [0.5, 0.5, 0.5]
+
 
 def build_imagenet_transform(
     train: bool = True, query: bool = False,

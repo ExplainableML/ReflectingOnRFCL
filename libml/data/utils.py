@@ -20,11 +20,11 @@ def split_train_val(
             sel = indexes[int(val_split * len(indexes)) :]
             x_train.append(x[sel])
             y_train.append(y[sel])
-            if t:
+            if t is not None:
                 t_train.append(t[sel])
         x = np.concatenate(x_train)
         y = np.concatenate(y_train)
-        if t:
+        if t is not None:
             t = np.concatenate(t_train)
         return x, y, t
 
@@ -38,11 +38,11 @@ def split_train_val(
             sel = indexes[: int(val_split * len(indexes))]
             x_val.append(x[sel])
             y_val.append(y[sel])
-            if t:
+            if t is not None:
                 t_val.append(t[sel])
         x = np.concatenate(x_val)
         y = np.concatenate(y_val)
-        if t:
+        if t is not None:
             t = np.concatenate(t_val)
         return x, y, t
 

@@ -9,18 +9,22 @@ import torch.nn as nn
 from timm.models import vision_transformer as vit
 
 from .avg_token import AvgToken
-from .backbone import vit_lae, vit_dp, vit_lls, vit_l2p
-from .head.dynamic_simple import DynamicSimpleHead
+from .backbone import vit_lae, vit_dp, vit_lls, vit_l2p, vit_coda, vit_adam, vit_hide
+from .head.dynamic_simple import DynamicSimpleHead, DynamicSimpleHeadBiC
+from .head.dynamic_nmc import DynamicNMCHead
 from .head.kmeans import KMeansHead
 from .utils import freeze, unfreeze
 
 
 _BACKBONE = {
-    "ViT-B_16_lae": vit_lae.vit_b16_in21k,
+    "ViT-B_16_lae": vit_lae.vit_base_patch16_224_in21k,
+    "ViT-B_16_adam": vit_adam.SimpleVitNet,
     "ViT-B_16_l2p": vit_l2p.vit_base_patch16_224_in21k,
     "ViT-B_16_dp": vit_dp.vit_base_patch16_224_in21k,
     "ViT-B_16_lls": vit_lls.vit_base_patch16_224_in21k,
-    "ViT-B_16_ft": vit_l2p.vit_base_patch16_224_in21k
+    "ViT-B_16_ft": vit_l2p.vit_base_patch16_224_in21k,
+    "ViT-B_16_coda": vit_coda.vit_pt_imnet,
+    "ViT-B_16_hide": vit_hide.vit_base_patch16_224_in21k,
 }
 
 
@@ -44,6 +48,7 @@ class Model(nn.Module):
         self.model_name = cfg.backbone if not query else cfg.query
         self.model_kwargs = cfg.backbone_kwargs if not query else cfg.query_kwargs
         self.setup(query)
+        self.query = query
 
     def setup(self, query):
         self.backbone = self.create_backbone()
@@ -54,12 +59,24 @@ class Model(nn.Module):
 
     def forward(self, *args, **kwargs):
         out = self.backbone(*args, **kwargs)
-        if self.cfg.head == "KMeansHead":
-            out = self.head(out, *args)
-        elif self.model_name.endswith("l2p") or self.model_name.endswith("dp") or self.model_name.endswith("lls"):
-            out['logits'] = self.head(out['x'])
+        if self.cfg.head == "Identity" or (self.query and not self.model_name.endswith("hide")):
+            return out
+        elif self.model_name.endswith("l2p") or self.model_name.endswith("dp") or self.model_name.endswith("lls") or self.model_name.endswith("coda") or self.model_name.endswith("hide") or isinstance(out, dict):
+            if self.cfg.head == "DoubleHead":
+                if self.training:
+                    out['logits'] = self.head[0](out['x'], *args)
+                else:
+                    out['logits'] = self.head[1](out['x'], *args)
+            else:
+                out['logits'] = self.head(out['x'], *args)
         else:
-            out = self.head(out)
+            if self.cfg.head == "DoubleHead":
+                if self.training:
+                    out = self.head[0](out, *args)
+                else:
+                    out = self.head[1](out, *args)
+            else:
+                out = self.head(out, *args)
         return out
 
     def create_backbone(self):
@@ -90,7 +107,8 @@ class Model(nn.Module):
         #    return nn.Identity()
 
         kwargs = dict(**self.cfg.head_kwargs)
-        kwargs["num_features"] = self.backbone.num_features
+        if "num_features" not in kwargs:
+            kwargs["num_features"] = self.backbone.num_features
         backbone = self.cfg.backbone.lower()
         if backbone.startswith("vit"):
             start = kwargs.pop("pool_start", 0)
@@ -103,6 +121,14 @@ class Model(nn.Module):
 
         if self.cfg.head == "KMeansHead":
             return KMeansHead(**kwargs)
+        elif self.cfg.head == "DynamicNMCHead":
+            return DynamicNMCHead(**kwargs)
+        elif self.cfg.head == "DoubleHead":
+            return nn.ModuleList([DynamicSimpleHead(**kwargs), DynamicNMCHead(**kwargs)])
+        elif self.cfg.head == "DynamicSimpleHeadBiC":
+            return DynamicSimpleHeadBiC(**kwargs)
+        elif self.cfg.head == "Identity":
+            return nn.Identity()
         else:
             return DynamicSimpleHead(**kwargs)
 

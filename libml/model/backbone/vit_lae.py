@@ -331,7 +331,7 @@ class Attention(nn.Module, PromptMixin, PrefixMixin, AdapterMixin):
         self.proj_drop = nn.Dropout(proj_drop)
 
     def forward(self, x):
-        #x = self.add_prompt(x)
+        x = self.add_prompt(x)
 
         B, N, C = x.shape
         qkv = self.adapt_module("qkv", x)
@@ -358,7 +358,7 @@ class Attention(nn.Module, PromptMixin, PrefixMixin, AdapterMixin):
         x = self.adapt_module("proj", x)  # x = self.proj(x)
         x = self.proj_drop(x)
 
-        #x = self.reduce_prompt(x)
+        x = self.reduce_prompt(x)
 
         return x
 
@@ -531,7 +531,7 @@ class VisionTransformer(nn.Module, PromptMixin):
     def forward_features(self, x):
         x = self.patch_embed(x)
 
-        x = self.add_prompt(x)
+        #x = self.add_prompt(x)
         # stole cls_tokens impl from Phil Wang, thanks
         cls_token = self.cls_token.expand(x.shape[0], -1, -1)
         if self.dist_token is None:
