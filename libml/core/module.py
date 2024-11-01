@@ -1,4 +1,10 @@
 # -*- coding: utf-8 -*-
+"""
+This script was adapted from the original file in https://github.com/gqk/LAE and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+"""
 
 import gc
 from contextlib import contextmanager
@@ -513,7 +519,7 @@ class Module(ModuleABC):
         if not self.cfg.debug:
             wandb.log(wb_log)
         else:
-            print(wb_log)
+            logging.info(wb_log)
 
     @torch.no_grad()
     def evaluate(self, loader: DataLoader = None):
@@ -544,7 +550,7 @@ class Module(ModuleABC):
         )
 
         if self.cfg.pet_cls.startswith("Pool") and False: #self.cfg.pet_kwargs.log_key_stats:
-            print("Logging pool keys to wandb...")
+            logging.info("Logging pool keys to wandb...")
             keys = [[[key.cpu().tolist()] for key in pet.pool_keys.data] for pet in self.pets]
             key_dict = {f"pool_keys_block{b}": wandb.Table(data=block, columns=[f"pool_keys"]) for b, block in
                         enumerate(keys)}

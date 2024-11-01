@@ -1,12 +1,13 @@
-import os
-from typing import Tuple, Union
+# -*- coding: utf-8 -*-
+"""
+This script was adapted from the original file in https://github.com/gqk/LAE and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
 
-import numpy as np
+(c) 2024 Lukas Thede
+"""
+
 from continuum.datasets import ImageFolderDataset, _ContinuumDataset
-from continuum.download import download, untar
-from continuum.tasks import TaskType
 from torchvision import transforms
-from torchvision import datasets as torchdata
 
 
 class OmniBench(ImageFolderDataset):

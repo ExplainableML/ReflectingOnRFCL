@@ -1,4 +1,10 @@
 # -*- coding: utf-8 -*-
+"""
+This script was adapted from the original file in https://github.com/gqk/LAE and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+"""
 
 from typing import Optional
 
@@ -119,8 +125,6 @@ class PromptGenerator(nn.Module):
         # The input with the prompt concatenated to the front. [B, prompt+token, C]
         out['total_prompt_len'] = batched_prompt.shape[1]
         out['prompted_embedding'] = torch.cat([batched_prompt, x], dim=1)
-
-
 
         return out
 

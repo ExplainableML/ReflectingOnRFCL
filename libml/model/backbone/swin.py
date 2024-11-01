@@ -1,4 +1,10 @@
-""" Swin Transformer
+"""
+This script was adapted from the original file in https://github.com/gqk/LAE and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+------------------------------------------
+Swin Transformer
 A PyTorch impl of : `Swin Transformer: Hierarchical Vision Transformer using Shifted Windows`
     - https://arxiv.org/pdf/2103.14030
 

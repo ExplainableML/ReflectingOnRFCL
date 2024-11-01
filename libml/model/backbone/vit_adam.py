@@ -1,3 +1,10 @@
+"""
+This script was adapted from the original file in https://github.com/zhoudw-zdw/RevisitingCIL and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+"""
+
 import copy
 import math
 from torch import nn

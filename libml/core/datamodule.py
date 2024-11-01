@@ -1,4 +1,10 @@
 # -*- coding: utf-8 -*-
+"""
+This script was adapted from the original file in https://github.com/gqk/LAE and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+"""
 import sys
 
 import numpy as np
@@ -315,25 +321,25 @@ class DataModule(DataModuleABC):
 
 
         # check number of classes and num samples
-        print('Train dataset:')
+        logging.info('Train dataset:')
         task_set = self.dataset_train.to_taskset()
         # print all attribute of task_set
-        print(dir(task_set))
+        logging.info(dir(task_set))
         num_classes = len(np.unique(task_set._y))
         num_samples_per_class = np.bincount(task_set._y.astype(int))
         num_samples = len(task_set._x)
-        print(f"Number of classes: {num_classes}")
-        print(f"Number of samples: {num_samples}")
-        print(f"Number of samples per class: {num_samples_per_class}")
+        logging.info(f"Number of classes: {num_classes}")
+        logging.info(f"Number of samples: {num_samples}")
+        logging.info(f"Number of samples per class: {num_samples_per_class}")
 
-        print('Val dataset:')
+        logging.info('Val dataset:')
         task_set = self.dataset_val.to_taskset()
         num_classes = len(np.unique(task_set._y))
         num_samples = len(task_set._x)
         num_samples_per_class = np.bincount(task_set._y.astype(int))
-        print(f"Number of classes: {num_classes}")
-        print(f"Number of samples: {num_samples}")
-        print(f"Number of samples per class: {num_samples_per_class}")
+        logging.info(f"Number of classes: {num_classes}")
+        logging.info(f"Number of samples: {num_samples}")
+        logging.info(f"Number of samples per class: {num_samples_per_class}")
 
         self.scenario_train = ClassIncremental(
             self.dataset_train,

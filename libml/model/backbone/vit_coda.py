@@ -1,3 +1,9 @@
+"""
+This script was adapted from the original file in https://github.com/GT-RIPL/CODA-Prompt and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+"""
 '''
  * Based on vit from blip code base
  * https://github.com/salesforce/BLIP

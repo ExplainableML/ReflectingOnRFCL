@@ -1,4 +1,10 @@
 # -*- coding: utf-8 -*-
+"""
+This script was adapted from the original file in https://github.com/gqk/LAE and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+"""
 
 import wandb
 import os
@@ -16,11 +22,6 @@ from .trainer import Trainer, TrainerConf
 FLAGS = flags.FLAGS
 flags.DEFINE_bool("m", True, "multirun")
 flags.DEFINE_string("config-name", "", "config name")
-#flags.DEFINE_string("config", "", "config file name")
-#flags.DEFINE_string("config_dir", "config", "config directory")
-#flags.DEFINE_bool("print_config", False, "print config and exit")
-#flags.DEFINE_bool("evaluate", False, "evaluate mode")
-#flags.DEFINE_bool("debug", False, "debug mode")
 
 
 @dataclass

@@ -1,4 +1,11 @@
 # -*- coding: utf-8 -*-
+"""
+This script was adapted from the original file in https://github.com/gqk/LAE and is licensed under the MIT License.
+For more details, see the LICENSE file in the root directory of this repository.
+
+(c) 2024 Lukas Thede
+"""
+
 import os.path
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,11 +69,6 @@ class Trainer(TrainerABC):
         task_id = self.datamodule.current_task
         self.log_dir = Path(self.base_dir)
         self.ckpt_dir = os.path.join(self.log_dir, "checkpoints", self.cfg.experiment, str(self.cfg.seed_everything))
-
-        #if self.is_global_zero and self.cfg.checkpoint:
-        #    self.ckpt_dir.mkdir(parents=True, exist_ok=True)
-        #    logging.get_absl_handler().use_absl_log_file("log", self.log_dir)
-        #    self.save_config()
 
         self.module.setup()
 
